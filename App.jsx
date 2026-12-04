@@ -624,7 +624,7 @@ export default function App() {
 
   if (!usuarioEfectivo) {
     return (
-      <div style={styles.app}>
+      <div className="srtf-app" style={styles.app}>
         <style>{css}</style>
         <LoginScreen
           usuarios={usuarios}
@@ -664,13 +664,18 @@ export default function App() {
     }
     setAnaliticaOpen(true);
   }
+  // En celular (sin mouse) el menú se abre y se cierra tocando; con mouse se abre al pasar el cursor.
+  const hayMouse = () => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(hover: hover)").matches;
+  function entrarAnalitica() { if (hayMouse()) abrirAnalitica(); }
+  function clicAnalitica() { if (!hayMouse() && analiticaOpen) setAnaliticaOpen(false); else abrirAnalitica(); }
   function cerrarAnalitica() {
+    if (!hayMouse()) return;
     clearTimeout(cerrarFlyRef.current);
     cerrarFlyRef.current = setTimeout(() => setAnaliticaOpen(false), 220);
   }
 
   return (
-    <div style={styles.app}>
+    <div className="srtf-app" style={styles.app}>
       <style>{css}</style>
       <button className="srtf-navtoggle" onClick={() => setNavOpen((o) => !o)} aria-label="Abrir menú">
         ☰ {TABS.find((t) => t.id === tab)?.label}
@@ -691,11 +696,11 @@ export default function App() {
               <React.Fragment key={e.tipo === "analitica" ? "analitica-menu" : e.t.id}>
                 {nuevoGrupo && <div className="srtf-navgroup">{grupo}</div>}
                 {e.tipo === "analitica" ? (
-                  <div onMouseEnter={abrirAnalitica} onMouseLeave={cerrarAnalitica}>
+                  <div onMouseEnter={entrarAnalitica} onMouseLeave={cerrarAnalitica}>
                     <button
                       ref={analiticaBtnRef}
                       className={"srtf-navitem srtf-navparent" + (ANALITICA_IDS.includes(tab) ? " active" : "") + (analiticaOpen ? " hover" : "")}
-                      onClick={abrirAnalitica}
+                      onClick={clicAnalitica}
                       aria-haspopup="true"
                       aria-expanded={analiticaOpen}
                     >
@@ -703,6 +708,16 @@ export default function App() {
                       <span style={{ flex: 1 }}>Analítica</span>
                       <span style={{ opacity: 0.7 }}>▸</span>
                     </button>
+                    {analiticaOpen && !hayMouse() && subAnalitica.map((t) => (
+                      <button
+                        key={t.id}
+                        className={"srtf-navitem srtf-navsub" + (tab === t.id ? " active" : "")}
+                        onClick={() => { setTab(t.id); setNavOpen(false); setAnaliticaOpen(false); }}
+                      >
+                        <span className="srtf-navicon">{t.icon}</span>
+                        {t.label}
+                      </button>
+                    ))}
                   </div>
                 ) : (
                   <button
@@ -717,8 +732,8 @@ export default function App() {
             );
           })}
         </div>
-        {analiticaOpen && (
-          <div className="srtf-flyout" style={{ top: flyPos.top, left: flyPos.left }} onMouseEnter={abrirAnalitica} onMouseLeave={cerrarAnalitica}>
+        {analiticaOpen && hayMouse() && (
+          <div className="srtf-flyout" style={{ top: flyPos.top, left: flyPos.left }} onMouseEnter={entrarAnalitica} onMouseLeave={cerrarAnalitica}>
             <div className="srtf-flyout-title">Analítica</div>
             {subAnalitica.map((t) => (
               <button
@@ -754,7 +769,7 @@ export default function App() {
         <button className="srtf-syncbtn" onClick={() => exportarDatos(true)}>⇩ Respaldo completo (con imágenes)</button>
         <div className="srtf-navfoot">
           {lastSync ? `Última carga: ${lastSync.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })}` : ""}
-          <br />Guardado por cuenta de Claude
+          <br />Datos guardados en la nube
           <br /><span style={{ opacity: 0.6 }}>{BUILD_VERSION}</span></div>
       </nav>
 
@@ -7281,6 +7296,7 @@ const css = `
 .srtf-navitem:hover { background:#1F2E3B; }
 .srtf-navitem.active { background:#2563EB; color:#FFFFFF; font-weight:600; }
 .srtf-navparent { width:100%; }
+.srtf-navsub { width:100%; padding-left:30px; font-size:13px; }
 .srtf-navparent.hover { background:#1F2E3B; }
 .srtf-navparent.active.hover { background:#2563EB; }
 .srtf-flyout { position:fixed; z-index:60; min-width:236px; background:#0B1F3A; border:1px solid #2C3E4D; border-radius:0 10px 10px 0; padding:8px; box-shadow:6px 6px 22px rgba(0,0,0,0.28); display:flex; flex-direction:column; gap:2px; }
@@ -7436,7 +7452,7 @@ const css = `
 }
 
 @media (max-width: 820px) {
-  .srtf-navtoggle { display:block; width:100%; text-align:left; background:#0B1F3A; color:#fff; border:none; padding:14px 18px; font-size:14px; font-weight:600; }
+  .srtf-navtoggle { display:block; width:100%; text-align:left; background:#0B1F3A; color:#fff; border:none; padding:14px 18px; font-size:14px; font-weight:600; position:sticky; top:0; z-index:30; padding-top:max(14px, env(safe-area-inset-top)); }
   .srtf-sidebar { position:fixed; left:-260px; top:0; bottom:0; z-index:40; transition:left .18s ease; box-shadow:2px 0 12px rgba(0,0,0,0.25); }
   .srtf-sidebar.open { left:0; }
   .srtf-app { flex-direction:column; }
