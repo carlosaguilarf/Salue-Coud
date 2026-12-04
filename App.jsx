@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from "react";
 import * as XLSX from "xlsx";
 
 /* ---------------------------------------------------------
@@ -1991,9 +1991,110 @@ function calcularTotalesFactura(items) {
   return { bruto, descuentos, subtotal, iva, total: subtotal + iva, porTarifa };
 }
 
+function normBusq(x) {
+  return String(x || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+}
+
+// Buscador de producto tipo "lista desplegable": filtra por varias palabras (sin tildes), muestra todo el inventario
+// que coincide (se cargan 60 más al bajar en la lista) y se maneja con flechas arriba/abajo, Enter y Esc.
+const BuscadorProducto = React.memo(function BuscadorProducto({ lid, indice, nombre, tieneProducto, onElegir, onLibre }) {
+  const [texto, setTexto] = useState("");
+  const [abierto, setAbierto] = useState(false);
+  const [activo, setActivo] = useState(0);
+  const [limite, setLimite] = useState(60);
+  const inputRef = useRef(null);
+  const listaRef = useRef(null);
+  const q = useDeferredValue(texto);
+
+  const resultados = useMemo(() => {
+    if (!abierto) return [];
+    const tok = normBusq(q).split(/\s+/).filter(Boolean);
+    if (tok.length === 0) return indice;
+    const f = indice.filter((e) => tok.every((t) => e.s.includes(t)));
+    const q0 = tok.join(" ");
+    const pri = (e) => (e.c.startsWith(q0) ? 0 : e.n.startsWith(q0) ? 1 : 2);
+    return f.map((e) => [pri(e), e]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  }, [q, abierto, indice]);
+
+  useEffect(() => {
+    if (!abierto || !listaRef.current) return;
+    const el = listaRef.current.querySelector('[data-activo="1"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
+  }, [activo, abierto]);
+
+  function cerrar() { setAbierto(false); setTexto(""); }
+  function elegir(p) { cerrar(); onElegir(lid, p); }
+  function libre() { const t = texto.trim(); if (!t) return; cerrar(); onLibre(lid, t); }
+
+  function onKey(e) {
+    const visibles = Math.min(resultados.length, limite);
+    if (e.key === "ArrowDown") { e.preventDefault(); setAbierto(true); setActivo((a) => Math.min(a + 1, Math.max(visibles - 1, 0))); if (activo >= visibles - 3 && limite < resultados.length) setLimite((l) => l + 60); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setActivo((a) => Math.max(a - 1, 0)); }
+    else if (e.key === "Enter") { e.preventDefault(); if (abierto && resultados[activo]) elegir(resultados[activo].p); else if (abierto && resultados.length === 0) libre(); }
+    else if (e.key === "Escape") { cerrar(); }
+    else if (e.key === "Tab") { setAbierto(false); setTexto(""); }
+  }
+  function onScroll(e) {
+    const el = e.currentTarget;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 60 && limite < resultados.length) setLimite((l) => l + 60);
+  }
+
+  const visibles = abierto ? resultados.slice(0, limite) : [];
+  return (
+    <div className="srtf-combo">
+      <input
+        ref={inputRef}
+        className="srtf-input"
+        style={{ marginBottom: 0 }}
+        placeholder={tieneProducto ? nombre : "Buscar producto por nombre o código…"}
+        value={abierto ? texto : tieneProducto ? nombre : ""}
+        onFocus={(e) => { setAbierto(true); setTexto(""); setActivo(0); setLimite(60); if (e.target.select) e.target.select(); }}
+        onBlur={() => { setAbierto(false); setTexto(""); }}
+        onChange={(e) => { setTexto(e.target.value); setActivo(0); setLimite(60); setAbierto(true); }}
+        onKeyDown={onKey}
+        autoComplete="off"
+        role="combobox"
+        aria-expanded={abierto}
+      />
+      {abierto && (
+        <div className="srtf-combo-lista" ref={listaRef} onScroll={onScroll}>
+          <div className="srtf-combo-info">
+            {resultados.length.toLocaleString("es-CO")} producto(s){texto.trim() ? ` con “${texto.trim()}”` : " en el inventario"} · usa ↑ ↓ y Enter
+          </div>
+          {visibles.map((e, idx) => {
+            const p = e.p;
+            return (
+              <div
+                key={p.id}
+                data-activo={idx === activo ? "1" : "0"}
+                className={"srtf-combo-item" + (idx === activo ? " activo" : "")}
+                onMouseDown={(ev) => { ev.preventDefault(); elegir(p); }}
+                onMouseEnter={() => setActivo(idx)}
+              >
+                <span className="srtf-combo-cod">{p.codigo || "—"}</span>
+                <span className="srtf-combo-nom">{p.nombre}</span>
+                <span className="srtf-combo-meta">
+                  <span style={{ color: p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{p.stock <= 0 ? "Sin stock" : `Stock ${p.stock}`}</span> · {formatCOP(p.precio)}
+                </span>
+              </div>
+            );
+          })}
+          {resultados.length === 0 && <div className="srtf-combo-info">No hay productos con esa búsqueda.</div>}
+          {texto.trim() && (
+            <div className="srtf-combo-item srtf-combo-libre" onMouseDown={(ev) => { ev.preventDefault(); libre(); }}>
+              ➕ Usar “{texto.trim()}” como ítem libre (servicio, flete… no mueve inventario)
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuarios, vendedorActual, empresa, config, onCancel, onSave, notify }) {
   const editando = !!venta;
   const ivaDefault = empresa && /no responsable/i.test(empresa.responsabilidadTributaria || "") ? 0 : 19;
+  const lineaVacia = () => ({ lid: uid(), productoId: "", nombre: "", codigo: "", unidad: "", cantidad: 1, precioLista: 0, descuentoPct: 0, ivaPct: ivaDefault, costo: 0 });
   const [clienteId, setClienteId] = useState(venta ? venta.clienteId : "");
   const [busquedaCli, setBusquedaCli] = useState("");
   const [fecha, setFecha] = useState(venta ? venta.fecha : todayISO());
@@ -2009,10 +2110,9 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
           lid: uid(), productoId: i.productoId || ("libre-" + uid()), nombre: i.nombre, codigo: i.codigo || "", unidad: i.unidad || "",
           cantidad: i.cantidad, precioLista: i.precioLista != null ? i.precioLista : i.precio,
           descuentoPct: i.descuentoPct || 0, ivaPct: i.ivaPct || 0, costo: i.costo || 0,
-        }))
-      : []
+        })).concat([lineaVacia()])
+      : [lineaVacia(), lineaVacia(), lineaVacia()]
   );
-  const [search, setSearch] = useState("");
   const [nuevoCli, setNuevoCli] = useState(null);
 
   const cliente = clientes.find((c) => c.id === clienteId);
@@ -2022,11 +2122,12 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
     return clientes.filter((c) => c.id !== "cli-generico" && ((c.nombre || "").toLowerCase().includes(s) || (c.nit || "").toLowerCase().includes(s))).slice(0, 6);
   }, [busquedaCli, clientes]);
 
-  const matches = useMemo(() => {
-    const s = search.trim().toLowerCase();
-    if (!s) return [];
-    return productos.filter((p) => (p.nombre || "").toLowerCase().includes(s) || (p.codigo || "").toLowerCase().includes(s) || (p.codigoBarras || "").toLowerCase().includes(s)).slice(0, 8);
-  }, [search, productos]);
+  const indice = useMemo(
+    () => productos
+      .map((p) => ({ p, c: normBusq(p.codigo), n: normBusq(p.nombre), s: normBusq((p.codigo || "") + " " + (p.nombre || "") + " " + (p.codigoBarras || "") + " " + (p.categoria || "")) }))
+      .sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0)),
+    [productos]
+  );
 
   const cantAnterior = useMemo(() => {
     const m = new Map();
@@ -2034,21 +2135,36 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
     return m;
   }, [venta]);
 
-  function addProducto(p) {
-    setItems((its) => {
-      const ex = its.find((i) => i.productoId === p.id);
-      if (ex) return its.map((i) => (i.lid === ex.lid ? { ...i, cantidad: Number(i.cantidad) + 1 } : i));
-      return [...its, { lid: uid(), productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: Number(p.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: Number(p.costo) || 0 }];
-    });
-    setSearch("");
-  }
-  function addLibre() {
-    setItems((its) => [...its, { lid: uid(), productoId: "libre-" + uid(), nombre: "", codigo: "", unidad: "", cantidad: 1, precioLista: 0, descuentoPct: 0, ivaPct: ivaDefault, costo: 0 }]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const enfocar = (id) => setTimeout(() => { const el = document.getElementById(id); if (el) { el.focus(); if (el.select) el.select(); } }, 30);
+
+  const elegirProducto = useCallback((lid, p) => {
+    const its = itemsRef.current;
+    const ex = its.find((i) => i.productoId === p.id && i.lid !== lid);
+    if (ex) {
+      setItems((cur) => cur.map((i) => (i.lid === ex.lid ? { ...i, cantidad: Number(i.cantidad) + 1 } : i)));
+      notify(`"${p.nombre}" ya estaba en la factura: se sumó una unidad`);
+      enfocar("qty-" + ex.lid);
+      return;
+    }
+    setItems((cur) => cur.map((i) => (i.lid === lid ? { ...i, productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: Number(p.precio) || 0, descuentoPct: 0, costo: Number(p.costo) || 0 } : i)));
+    enfocar("qty-" + lid);
+  }, []);
+  const elegirLibre = useCallback((lid, texto) => {
+    setItems((cur) => cur.map((i) => (i.lid === lid ? { ...i, productoId: "libre-" + uid(), nombre: texto, codigo: "", cantidad: 1, precioLista: 0, costo: 0 } : i)));
+    enfocar("pr-" + lid);
+  }, []);
+  function agregarLinea() {
+    const nueva = lineaVacia();
+    setItems((its) => [...its, nueva]);
+    setTimeout(() => { const el = document.querySelector(`[data-linea="${nueva.lid}"] input`); if (el) el.focus(); }, 40);
   }
   function upd(lid, campo, valor) { setItems((its) => its.map((i) => (i.lid === lid ? { ...i, [campo]: valor } : i))); }
-  function quitar(lid) { setItems((its) => its.filter((i) => i.lid !== lid)); }
+  function quitar(lid) { setItems((its) => (its.length <= 1 ? [lineaVacia()] : its.filter((i) => i.lid !== lid))); }
+  const llenas = items.filter((i) => i.productoId);
 
-  const t = calcularTotalesFactura(items);
+  const t = calcularTotalesFactura(llenas);
   const vencimiento = formaPago === "credito" ? addDaysISO(fecha, plazo) : null;
 
   function crearCliente() {
@@ -2062,8 +2178,8 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
   function guardar() {
     if (!cliente) { notify("Selecciona el cliente de la factura", "error"); return; }
     if (formaPago === "credito" && cliente.id === "cli-generico") { notify("Para vender a crédito selecciona un cliente registrado", "error"); return; }
-    if (items.length === 0) { notify("Agrega al menos un producto o ítem", "error"); return; }
-    for (const i of items) {
+    if (llenas.length === 0) { notify("Agrega al menos un producto: busca en cualquiera de las líneas", "error"); return; }
+    for (const i of llenas) {
       if (!String(i.nombre).trim()) { notify("Hay un ítem sin descripción", "error"); return; }
       if (!(Number(i.cantidad) > 0)) { notify(`Revisa la cantidad de "${i.nombre}"`, "error"); return; }
       if (!(Number(i.precioLista) >= 0)) { notify(`Revisa el precio de "${i.nombre}"`, "error"); return; }
@@ -2071,7 +2187,7 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
     }
     if (!fecha) { notify("Indica la fecha de emisión", "error"); return; }
     if (!(venta && venta.importado) && !config.permitirSinStock) {
-      for (const i of items) {
+      for (const i of llenas) {
         const prod = productos.find((p) => p.id === i.productoId);
         if (!prod) continue;
         const disp = (prod ? prod.stock : 0) + (cantAnterior.get(i.productoId) || 0);
@@ -2079,7 +2195,7 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
       }
     }
     const vend = usuarios.find((u) => u.id === vendedorId);
-    const lineas = items.map((i) => {
+    const lineas = llenas.map((i) => {
       const cant = Number(i.cantidad), lista = Number(i.precioLista), d = Number(i.descuentoPct) || 0;
       const base = Math.round(cant * lista - Math.round((cant * lista * d) / 100));
       return {
@@ -2218,48 +2334,48 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
 
       <div className="srtf-card">
         <h3>Productos y servicios</h3>
-        <input className="srtf-input" placeholder="Buscar producto por nombre, código o código de barras…" value={search} onChange={(e) => setSearch(e.target.value)} />
-        {matches.length > 0 && (
-          <div className="srtf-suggest">
-            {matches.map((p) => (
-              <button key={p.id} className="srtf-suggest-item" onClick={() => addProducto(p)}>
-                <div className="srtf-row-title">{p.nombre}</div>
-                <div className="srtf-row-sub">{p.codigo} · Stock {p.stock} · {formatCOP(p.precio)}</div>
-              </button>
-            ))}
+        <div className="srtf-lineas">
+          <div className="srtf-linea-head">
+            <span>#</span><span>Código</span><span>Producto</span><span>Cant.</span><span>Precio unit.</span><span>Desc. %</span><span>IVA</span><span style={{ textAlign: "right" }}>Valor</span><span></span>
           </div>
-        )}
-        <div style={{ overflowX: "auto" }}>
-          <table className="srtf-table">
-            <thead><tr><th>Descripción</th><th>Cant.</th><th>Precio unit.</th><th>Desc. %</th><th>IVA %</th><th style={{ textAlign: "right" }}>Valor</th><th></th></tr></thead>
-            <tbody>
-              {items.map((i) => {
-                const base = Math.round(Number(i.cantidad) * Number(i.precioLista) * (1 - (Number(i.descuentoPct) || 0) / 100));
-                return (
-                  <tr key={i.lid}>
-                    <td style={{ minWidth: 220 }}>
-                      <input className="srtf-input" style={{ marginBottom: 0 }} value={i.nombre} onChange={(e) => upd(i.lid, "nombre", e.target.value)} placeholder="Descripción" />
-                      {i.codigo && <div className="srtf-row-sub">{i.codigo}</div>}
-                      {String(i.productoId).startsWith("libre-") && <div className="srtf-row-sub">Ítem libre (no mueve inventario)</div>}
-                    </td>
-                    <td><input type="number" min="0" step="any" className="srtf-input-qty" value={i.cantidad} onChange={(e) => upd(i.lid, "cantidad", e.target.value)} /></td>
-                    <td><input type="number" min="0" step="any" className="srtf-input-qty" style={{ width: 96 }} value={i.precioLista} onChange={(e) => upd(i.lid, "precioLista", e.target.value)} /></td>
-                    <td><input type="number" min="0" max="100" step="any" className="srtf-input-qty" style={{ width: 60 }} value={i.descuentoPct} onChange={(e) => upd(i.lid, "descuentoPct", e.target.value)} /></td>
-                    <td>
-                      <select className="srtf-input-qty" style={{ width: 70 }} value={i.ivaPct} onChange={(e) => upd(i.lid, "ivaPct", Number(e.target.value))}>
-                        {IVA_TARIFAS.map((x) => <option key={x} value={x}>{x}%</option>)}
-                      </select>
-                    </td>
-                    <td style={{ textAlign: "right" }}>{formatCOP(base)}</td>
-                    <td><button className="srtf-icon-btn" onClick={() => quitar(i.lid)} title="Quitar">✕</button></td>
-                  </tr>
-                );
-              })}
-              {items.length === 0 && <tr><td colSpan={7} className="srtf-empty">Busca un producto arriba o agrega un ítem libre.</td></tr>}
-            </tbody>
-          </table>
+          {items.map((i, n) => {
+            const lleno = !!i.productoId;
+            const libre = String(i.productoId).startsWith("libre-");
+            const base = Math.round(Number(i.cantidad) * Number(i.precioLista) * (1 - (Number(i.descuentoPct) || 0) / 100));
+            return (
+              <div className="srtf-linea" key={i.lid} data-linea={i.lid} style={lleno ? undefined : { opacity: 0.97 }}>
+                <div className="c-num">{n + 1}</div>
+                <div className="c-cod">
+                  <span className="srtf-lbl-m">Código</span>
+                  {libre ? (
+                    <input className="srtf-input" style={{ marginBottom: 0 }} placeholder="Código" value={i.codigo} onChange={(e) => upd(i.lid, "codigo", e.target.value)} />
+                  ) : (
+                    <span className="srtf-linea-cod">{i.codigo || (lleno ? "—" : "")}</span>
+                  )}
+                </div>
+                <div className="c-prod">
+                  <BuscadorProducto lid={i.lid} indice={indice} nombre={i.nombre} tieneProducto={lleno} onElegir={elegirProducto} onLibre={elegirLibre} />
+                  {libre && <div className="srtf-row-sub">Ítem libre (no mueve inventario)</div>}
+                </div>
+                <div className="c-cant"><span className="srtf-lbl-m">Cant.</span><input id={"qty-" + i.lid} type="number" min="0" step="any" className="srtf-input-qty" disabled={!lleno} value={i.cantidad} onChange={(e) => upd(i.lid, "cantidad", e.target.value)} /></div>
+                <div className="c-precio"><span className="srtf-lbl-m">Precio unit.</span><input id={"pr-" + i.lid} type="number" min="0" step="any" className="srtf-input-qty" disabled={!lleno} value={i.precioLista} onChange={(e) => upd(i.lid, "precioLista", e.target.value)} /></div>
+                <div className="c-desc"><span className="srtf-lbl-m">Desc. %</span><input type="number" min="0" max="100" step="any" className="srtf-input-qty" disabled={!lleno} value={i.descuentoPct} onChange={(e) => upd(i.lid, "descuentoPct", e.target.value)} /></div>
+                <div className="c-iva">
+                  <span className="srtf-lbl-m">IVA</span>
+                  <select className="srtf-input-qty" disabled={!lleno} value={i.ivaPct} onChange={(e) => upd(i.lid, "ivaPct", Number(e.target.value))}>
+                    {IVA_TARIFAS.map((x) => <option key={x} value={x}>{x}%</option>)}
+                  </select>
+                </div>
+                <div className="c-val">{lleno ? formatCOP(base) : ""}</div>
+                <div className="c-del"><button className="srtf-icon-btn" onClick={() => quitar(i.lid)} title="Quitar línea">✕</button></div>
+              </div>
+            );
+          })}
         </div>
-        <button className="srtf-linklike" onClick={addLibre}>+ Agregar ítem libre (servicio, flete, etc.)</button>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10, flexWrap: "wrap" }}>
+          <button className="srtf-btn-secondary" onClick={agregarLinea}>+ Agregar línea</button>
+          <span className="srtf-row-sub">{llenas.length} producto(s) en la factura</span>
+        </div>
       </div>
 
       <div className="srtf-twocol">
@@ -7295,6 +7411,41 @@ const css = `
 .srtf-navitem { display:flex; align-items:center; gap:10px; text-align:left; background:transparent; border:none; color:#C3CDD3; padding:10px 10px; border-radius:6px; font-size:13.5px; cursor:pointer; }
 .srtf-navitem:hover { background:#1F2E3B; }
 .srtf-navitem.active { background:#2563EB; color:#FFFFFF; font-weight:600; }
+.srtf-combo { position:relative; }
+.srtf-combo-lista { position:absolute; z-index:25; left:0; top:calc(100% + 4px); min-width:min(560px, 92vw); max-height:320px; overflow-y:auto; background:#fff; border:1px solid #C9D1D6; border-radius:8px; box-shadow:0 10px 28px rgba(11,31,58,0.22); }
+.srtf-combo-info { padding:7px 12px; font-size:12px; color:#6B7A85; background:#F6F8F9; border-bottom:1px solid #E3E8EB; position:sticky; top:0; }
+.srtf-combo-item { display:grid; grid-template-columns:96px 1fr auto; gap:10px; align-items:center; padding:8px 12px; cursor:pointer; border-bottom:1px solid #F0F3F5; font-size:13.5px; }
+.srtf-combo-item.activo { background:#EAF1FE; }
+.srtf-combo-cod { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:#2563EB; font-weight:600; overflow:hidden; text-overflow:ellipsis; }
+.srtf-combo-nom { color:#182228; }
+.srtf-combo-meta { font-size:12px; color:#5F717C; white-space:nowrap; }
+.srtf-combo-libre { display:block; color:#2563EB; font-size:13px; }
+.srtf-lineas { margin-top:6px; }
+.srtf-linea-head, .srtf-linea { display:grid; grid-template-columns:30px 112px minmax(240px,1fr) 80px 116px 74px 80px 112px 34px; gap:8px; align-items:center; }
+.srtf-linea-head { font-size:12px; color:#6B7A85; font-weight:600; padding:0 0 6px; border-bottom:1.5px solid #D8DEE2; }
+.srtf-linea { padding:8px 0; border-bottom:1px solid #EEF2F4; }
+.srtf-linea .srtf-input-qty { width:100%; box-sizing:border-box; margin:0; }
+.srtf-linea input:disabled, .srtf-linea select:disabled { background:#F3F5F6; }
+.srtf-linea-cod { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px; color:#2563EB; font-weight:600; word-break:break-all; }
+.srtf-linea .c-num { color:#8894A0; font-size:12px; text-align:center; }
+.srtf-linea .c-val { text-align:right; font-weight:600; }
+.srtf-lbl-m { display:none; font-size:11px; color:#6B7A85; margin-bottom:2px; }
+@media (max-width: 820px) {
+  .srtf-linea-head { display:none; }
+  .srtf-linea { grid-template-columns:repeat(6, 1fr); gap:8px; border:1px solid #D8DEE2; border-radius:10px; padding:10px; margin-top:10px; background:#FBFCFD; }
+  .srtf-linea .c-num { grid-column:1 / 4; text-align:left; font-weight:600; }
+  .srtf-linea .c-del { grid-column:4 / 7; text-align:right; grid-row:1; }
+  .srtf-linea .c-num, .srtf-linea .c-del { grid-row:1; }
+  .srtf-linea .c-prod { grid-column:1 / 7; grid-row:2; }
+  .srtf-linea .c-cod { grid-column:1 / 4; grid-row:3; }
+  .srtf-linea .c-cant { grid-column:4 / 7; grid-row:3; }
+  .srtf-linea .c-precio, .srtf-linea .c-desc, .srtf-linea .c-iva { grid-column:span 2; grid-row:4; }
+  .srtf-linea .c-val { grid-column:1 / 7; grid-row:5; font-size:15px; }
+  .srtf-lbl-m { display:block; }
+  .srtf-combo-lista { min-width:0; width:100%; max-height:260px; }
+  .srtf-combo-item { grid-template-columns:1fr auto; }
+  .srtf-combo-cod { grid-column:1 / 3; }
+}
 .srtf-navparent { width:100%; }
 .srtf-navsub { width:100%; padding-left:30px; font-size:13px; }
 .srtf-navparent.hover { background:#1F2E3B; }
