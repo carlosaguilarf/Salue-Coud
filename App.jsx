@@ -1995,106 +1995,165 @@ function normBusq(x) {
   return String(x || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 }
 
-// Buscador de producto tipo "lista desplegable": filtra por varias palabras (sin tildes), muestra todo el inventario
-// que coincide (se cargan 60 más al bajar en la lista) y se maneja con flechas arriba/abajo, Enter y Esc.
-const BuscadorProducto = React.memo(function BuscadorProducto({ lid, indice, nombre, tieneProducto, onElegir, onLibre }) {
+function fmtMoneda(v) {
+  const n = Number(v) || 0;
+  return "$" + n.toLocaleString("es-CO", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+// Ventana para agregar o editar un producto de la factura: 1) buscar (lista desplegable con todo el inventario que coincide,
+// flechas ↑ ↓ y Enter; carga 60 más al bajar) y 2) indicar cantidad, precio, descuento e IVA.
+function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault, onGuardar, onCerrar }) {
+  const [paso, setPaso] = useState(inicial ? "detalle" : "buscar");
   const [texto, setTexto] = useState("");
-  const [abierto, setAbierto] = useState(false);
   const [activo, setActivo] = useState(0);
   const [limite, setLimite] = useState(60);
-  const inputRef = useRef(null);
-  const listaRef = useRef(null);
+  const [d, setD] = useState(inicial ? { ...inicial } : null);
+  const [aviso, setAviso] = useState("");
   const q = useDeferredValue(texto);
+  const listaRef = useRef(null);
 
   const resultados = useMemo(() => {
-    if (!abierto) return [];
     const tok = normBusq(q).split(/\s+/).filter(Boolean);
     if (tok.length === 0) return indice;
     const f = indice.filter((e) => tok.every((t) => e.s.includes(t)));
     const q0 = tok.join(" ");
     const pri = (e) => (e.c.startsWith(q0) ? 0 : e.n.startsWith(q0) ? 1 : 2);
     return f.map((e) => [pri(e), e]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
-  }, [q, abierto, indice]);
+  }, [q, indice]);
 
   useEffect(() => {
-    if (!abierto || !listaRef.current) return;
+    if (paso !== "buscar" || !listaRef.current) return;
     const el = listaRef.current.querySelector('[data-activo="1"]');
     if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
-  }, [activo, abierto]);
+  }, [activo, paso]);
 
-  function cerrar() { setAbierto(false); setTexto(""); }
-  function elegir(p) { cerrar(); onElegir(lid, p); }
-  function libre() { const t = texto.trim(); if (!t) return; cerrar(); onLibre(lid, t); }
+  useEffect(() => {
+    function esc(e) { if (e.key === "Escape") onCerrar(); }
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [onCerrar]);
 
-  function onKey(e) {
-    const visibles = Math.min(resultados.length, limite);
-    if (e.key === "ArrowDown") { e.preventDefault(); setAbierto(true); setActivo((a) => Math.min(a + 1, Math.max(visibles - 1, 0))); if (activo >= visibles - 3 && limite < resultados.length) setLimite((l) => l + 60); }
+  function elegir(p) {
+    const ex = existentes.find((i) => i.productoId === p.id);
+    if (ex) { setD({ ...ex }); setAviso("Este producto ya está en la factura: ajusta la cantidad."); }
+    else { setD({ lid: null, productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: Number(p.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: Number(p.costo) || 0 }); setAviso(""); }
+    setPaso("detalle");
+  }
+  function elegirLibre() {
+    const t = texto.trim();
+    if (!t) return;
+    setD({ lid: null, productoId: "libre-" + uid(), nombre: t, codigo: "", unidad: "", cantidad: 1, precioLista: 0, descuentoPct: 0, ivaPct: ivaDefault, costo: 0 });
+    setAviso(""); setPaso("detalle");
+  }
+  function onKeyBuscar(e) {
+    const vis = Math.min(resultados.length, limite);
+    if (e.key === "ArrowDown") { e.preventDefault(); setActivo((a) => Math.min(a + 1, Math.max(vis - 1, 0))); if (activo >= vis - 3 && limite < resultados.length) setLimite((l) => l + 60); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setActivo((a) => Math.max(a - 1, 0)); }
-    else if (e.key === "Enter") { e.preventDefault(); if (abierto && resultados[activo]) elegir(resultados[activo].p); else if (abierto && resultados.length === 0) libre(); }
-    else if (e.key === "Escape") { cerrar(); }
-    else if (e.key === "Tab") { setAbierto(false); setTexto(""); }
+    else if (e.key === "Enter") { e.preventDefault(); if (resultados[activo]) elegir(resultados[activo].p); else elegirLibre(); }
   }
   function onScroll(e) {
     const el = e.currentTarget;
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 60 && limite < resultados.length) setLimite((l) => l + 60);
   }
 
-  const visibles = abierto ? resultados.slice(0, limite) : [];
+  const cant = d ? Number(d.cantidad) : 0;
+  const base = d ? Math.round(cant * (Number(d.precioLista) || 0) * (1 - (Number(d.descuentoPct) || 0) / 100)) : 0;
+  const iva = d ? Math.round((base * (Number(d.ivaPct) || 0)) / 100) : 0;
+  const disp = d ? disponible(d.productoId) : null;
+  const libre = d && String(d.productoId).startsWith("libre-");
+  const valido = d && String(d.nombre).trim() && cant > 0 && Number(d.precioLista) >= 0 && Number(d.descuentoPct) >= 0 && Number(d.descuentoPct) <= 100;
+  function set(campo, v) { setD((x) => ({ ...x, [campo]: v })); }
+  function guardar(seguir) {
+    if (!valido) return;
+    onGuardar({ ...d, nombre: String(d.nombre).trim(), cantidad: cant, precioLista: Number(d.precioLista) || 0, descuentoPct: Number(d.descuentoPct) || 0 }, seguir);
+  }
+  function enterDetalle(e) { if (e.key === "Enter") { e.preventDefault(); guardar(false); } }
+
   return (
-    <div className="srtf-combo">
-      <input
-        ref={inputRef}
-        className="srtf-input"
-        style={{ marginBottom: 0 }}
-        placeholder={tieneProducto ? nombre : "Buscar producto por nombre o código…"}
-        value={abierto ? texto : tieneProducto ? nombre : ""}
-        onFocus={(e) => { setAbierto(true); setTexto(""); setActivo(0); setLimite(60); if (e.target.select) e.target.select(); }}
-        onBlur={() => { setAbierto(false); setTexto(""); }}
-        onChange={(e) => { setTexto(e.target.value); setActivo(0); setLimite(60); setAbierto(true); }}
-        onKeyDown={onKey}
-        autoComplete="off"
-        role="combobox"
-        aria-expanded={abierto}
-      />
-      {abierto && (
-        <div className="srtf-combo-lista" ref={listaRef} onScroll={onScroll}>
-          <div className="srtf-combo-info">
-            {resultados.length.toLocaleString("es-CO")} producto(s){texto.trim() ? ` con “${texto.trim()}”` : " en el inventario"} · usa ↑ ↓ y Enter
-          </div>
-          {visibles.map((e, idx) => {
-            const p = e.p;
-            return (
-              <div
-                key={p.id}
-                data-activo={idx === activo ? "1" : "0"}
-                className={"srtf-combo-item" + (idx === activo ? " activo" : "")}
-                onMouseDown={(ev) => { ev.preventDefault(); elegir(p); }}
-                onMouseEnter={() => setActivo(idx)}
-              >
-                <span className="srtf-combo-cod">{p.codigo || "—"}</span>
-                <span className="srtf-combo-nom">{p.nombre}</span>
-                <span className="srtf-combo-meta">
-                  <span style={{ color: p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{p.stock <= 0 ? "Sin stock" : `Stock ${p.stock}`}</span> · {formatCOP(p.precio)}
-                </span>
+    <div className="srtf-modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onCerrar(); }}>
+      <div className="srtf-modal srtf-itemmodal">
+        {paso === "buscar" ? (
+          <>
+            <h3>Agregar producto o servicio</h3>
+            <input
+              autoFocus
+              className="srtf-input"
+              placeholder="Escribe el nombre o el código…"
+              value={texto}
+              onChange={(e) => { setTexto(e.target.value); setActivo(0); setLimite(60); }}
+              onKeyDown={onKeyBuscar}
+              autoComplete="off"
+            />
+            <div className="srtf-itemlista" ref={listaRef} onScroll={onScroll}>
+              <div className="srtf-combo-info">
+                {resultados.length.toLocaleString("es-CO")} producto(s){texto.trim() ? ` con “${texto.trim()}”` : " en el inventario"} · usa ↑ ↓ y Enter
               </div>
-            );
-          })}
-          {resultados.length === 0 && <div className="srtf-combo-info">No hay productos con esa búsqueda.</div>}
-          {texto.trim() && (
-            <div className="srtf-combo-item srtf-combo-libre" onMouseDown={(ev) => { ev.preventDefault(); libre(); }}>
-              ➕ Usar “{texto.trim()}” como ítem libre (servicio, flete… no mueve inventario)
+              {resultados.slice(0, limite).map((e, idx) => {
+                const p = e.p;
+                return (
+                  <div key={p.id} data-activo={idx === activo ? "1" : "0"} className={"srtf-combo-item" + (idx === activo ? " activo" : "")}
+                    onMouseDown={(ev) => { ev.preventDefault(); elegir(p); }} onMouseEnter={() => setActivo(idx)}>
+                    <span className="srtf-combo-cod">{p.codigo || "—"}</span>
+                    <span className="srtf-combo-nom">{p.nombre}</span>
+                    <span className="srtf-combo-meta">
+                      <span style={{ color: p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{p.stock <= 0 ? "Sin stock" : `Stock ${p.stock}`}</span> · {fmtMoneda(p.precio)}
+                    </span>
+                  </div>
+                );
+              })}
+              {resultados.length === 0 && <div className="srtf-combo-info">No hay productos con esa búsqueda.</div>}
+              {texto.trim() && (
+                <div className="srtf-combo-item srtf-combo-libre" onMouseDown={(ev) => { ev.preventDefault(); elegirLibre(); }}>
+                  ➕ Usar “{texto.trim()}” como ítem libre (servicio, flete… no mueve inventario)
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      )}
+            <div className="srtf-modal-actions"><button className="srtf-btn-secondary" onClick={onCerrar}>Cancelar</button></div>
+          </>
+        ) : (
+          <>
+            <h3>{d.lid ? "Editar producto" : "Agregar producto"}</h3>
+            {libre ? (
+              <div className="srtf-formgrid">
+                <div style={{ gridColumn: "1 / -1" }}><label className="srtf-label">Descripción</label><input className="srtf-input" value={d.nombre} onChange={(e) => set("nombre", e.target.value)} /></div>
+                <div style={{ gridColumn: "1 / -1" }}><label className="srtf-label">Código (opcional)</label><input className="srtf-input" value={d.codigo} onChange={(e) => set("codigo", e.target.value)} /></div>
+              </div>
+            ) : (
+              <div style={{ marginBottom: 12 }}>
+                <div className="srtf-item-nom">{d.nombre}</div>
+                <div className="srtf-item-sub">{d.codigo}</div>
+              </div>
+            )}
+            {aviso && <p className="srtf-hint" style={{ color: "#B26B00" }}>{aviso}</p>}
+            <div className="srtf-formgrid" onKeyDown={enterDetalle}>
+              <div><label className="srtf-label">Cantidad</label><input autoFocus onFocus={(e) => e.target.select()} type="number" min="0" step="any" className="srtf-input" value={d.cantidad} onChange={(e) => set("cantidad", e.target.value)} /></div>
+              <div><label className="srtf-label">Precio unitario</label><input onFocus={(e) => e.target.select()} type="number" min="0" step="any" className="srtf-input" value={d.precioLista} onChange={(e) => set("precioLista", e.target.value)} /></div>
+              <div><label className="srtf-label">Descuento %</label><input onFocus={(e) => e.target.select()} type="number" min="0" max="100" step="any" className="srtf-input" value={d.descuentoPct} onChange={(e) => set("descuentoPct", e.target.value)} /></div>
+              <div><label className="srtf-label">IVA</label>
+                <select className="srtf-input" value={d.ivaPct} onChange={(e) => set("ivaPct", Number(e.target.value))}>
+                  {IVA_TARIFAS.map((x) => <option key={x} value={x}>{x}%</option>)}
+                </select>
+              </div>
+            </div>
+            {disp != null && <div className="srtf-row-sub" style={{ color: cant > disp ? "#B3261E" : undefined }}>Disponible en inventario: {disp}{cant > disp ? " · la cantidad supera el stock" : ""}</div>}
+            <div className="srtf-tirilla-row" style={{ marginTop: 10 }}><span>Valor (sin IVA)</span><span>{fmtMoneda(base)}</span></div>
+            {iva > 0 && <div className="srtf-tirilla-row"><span>IVA {d.ivaPct}%</span><span>{fmtMoneda(iva)}</span></div>}
+            <div className="srtf-modal-actions" style={{ flexWrap: "wrap" }}>
+              {!d.lid && <button className="srtf-btn-secondary" onClick={() => { setPaso("buscar"); setAviso(""); }}>← Cambiar</button>}
+              <button className="srtf-btn-secondary" onClick={onCerrar}>Cancelar</button>
+              {!d.lid && <button className="srtf-btn-secondary" disabled={!valido} onClick={() => guardar(true)}>Agregar y seguir</button>}
+              <button className="srtf-btn-primary" disabled={!valido} onClick={() => guardar(false)}>{d.lid ? "Guardar" : "Agregar"}</button>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
-});
+}
 
 function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuarios, vendedorActual, empresa, config, onCancel, onSave, notify }) {
   const editando = !!venta;
   const ivaDefault = empresa && /no responsable/i.test(empresa.responsabilidadTributaria || "") ? 0 : 19;
-  const lineaVacia = () => ({ lid: uid(), productoId: "", nombre: "", codigo: "", unidad: "", cantidad: 1, precioLista: 0, descuentoPct: 0, ivaPct: ivaDefault, costo: 0 });
   const [clienteId, setClienteId] = useState(venta ? venta.clienteId : "");
   const [busquedaCli, setBusquedaCli] = useState("");
   const [fecha, setFecha] = useState(venta ? venta.fecha : todayISO());
@@ -2110,9 +2169,11 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
           lid: uid(), productoId: i.productoId || ("libre-" + uid()), nombre: i.nombre, codigo: i.codigo || "", unidad: i.unidad || "",
           cantidad: i.cantidad, precioLista: i.precioLista != null ? i.precioLista : i.precio,
           descuentoPct: i.descuentoPct || 0, ivaPct: i.ivaPct || 0, costo: i.costo || 0,
-        })).concat([lineaVacia()])
-      : [lineaVacia(), lineaVacia(), lineaVacia()]
+        }))
+      : []
   );
+  const [modal, setModal] = useState(null); // null | { inicial, k }
+  const [menuId, setMenuId] = useState(null);
   const [nuevoCli, setNuevoCli] = useState(null);
 
   const cliente = clientes.find((c) => c.id === clienteId);
@@ -2135,34 +2196,16 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
     return m;
   }, [venta]);
 
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
-  const enfocar = (id) => setTimeout(() => { const el = document.getElementById(id); if (el) { el.focus(); if (el.select) el.select(); } }, 30);
-
-  const elegirProducto = useCallback((lid, p) => {
-    const its = itemsRef.current;
-    const ex = its.find((i) => i.productoId === p.id && i.lid !== lid);
-    if (ex) {
-      setItems((cur) => cur.map((i) => (i.lid === ex.lid ? { ...i, cantidad: Number(i.cantidad) + 1 } : i)));
-      notify(`"${p.nombre}" ya estaba en la factura: se sumó una unidad`);
-      enfocar("qty-" + ex.lid);
-      return;
-    }
-    setItems((cur) => cur.map((i) => (i.lid === lid ? { ...i, productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: Number(p.precio) || 0, descuentoPct: 0, costo: Number(p.costo) || 0 } : i)));
-    enfocar("qty-" + lid);
-  }, []);
-  const elegirLibre = useCallback((lid, texto) => {
-    setItems((cur) => cur.map((i) => (i.lid === lid ? { ...i, productoId: "libre-" + uid(), nombre: texto, codigo: "", cantidad: 1, precioLista: 0, costo: 0 } : i)));
-    enfocar("pr-" + lid);
-  }, []);
-  function agregarLinea() {
-    const nueva = lineaVacia();
-    setItems((its) => [...its, nueva]);
-    setTimeout(() => { const el = document.querySelector(`[data-linea="${nueva.lid}"] input`); if (el) el.focus(); }, 40);
+  function guardarItem(d, seguir) {
+    setItems((its) => (d.lid ? its.map((i) => (i.lid === d.lid ? d : i)) : [...its, { ...d, lid: uid() }]));
+    setModal(seguir ? { inicial: null, k: uid() } : null);
   }
-  function upd(lid, campo, valor) { setItems((its) => its.map((i) => (i.lid === lid ? { ...i, [campo]: valor } : i))); }
-  function quitar(lid) { setItems((its) => (its.length <= 1 ? [lineaVacia()] : its.filter((i) => i.lid !== lid))); }
-  const llenas = items.filter((i) => i.productoId);
+  function quitar(lid) { setItems((its) => its.filter((i) => i.lid !== lid)); setMenuId(null); }
+  const disponible = (pid) => {
+    const p = productos.find((x) => x.id === pid);
+    return p ? p.stock + (cantAnterior.get(pid) || 0) : null;
+  };
+  const llenas = items;
 
   const t = calcularTotalesFactura(llenas);
   const vencimiento = formaPago === "credito" ? addDaysISO(fecha, plazo) : null;
@@ -2333,50 +2376,42 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
       </div>
 
       <div className="srtf-card">
-        <h3>Productos y servicios</h3>
-        <div className="srtf-lineas">
-          <div className="srtf-linea-head">
-            <span>#</span><span>Código</span><span>Producto</span><span>Cant.</span><span>Precio unit.</span><span>Desc. %</span><span>IVA</span><span style={{ textAlign: "right" }}>Valor</span><span></span>
-          </div>
-          {items.map((i, n) => {
-            const lleno = !!i.productoId;
-            const libre = String(i.productoId).startsWith("libre-");
-            const base = Math.round(Number(i.cantidad) * Number(i.precioLista) * (1 - (Number(i.descuentoPct) || 0) / 100));
-            return (
-              <div className="srtf-linea" key={i.lid} data-linea={i.lid} style={lleno ? undefined : { opacity: 0.97 }}>
-                <div className="c-num">{n + 1}</div>
-                <div className="c-cod">
-                  <span className="srtf-lbl-m">Código</span>
-                  {libre ? (
-                    <input className="srtf-input" style={{ marginBottom: 0 }} placeholder="Código" value={i.codigo} onChange={(e) => upd(i.lid, "codigo", e.target.value)} />
-                  ) : (
-                    <span className="srtf-linea-cod">{i.codigo || (lleno ? "—" : "")}</span>
-                  )}
-                </div>
-                <div className="c-prod">
-                  <BuscadorProducto lid={i.lid} indice={indice} nombre={i.nombre} tieneProducto={lleno} onElegir={elegirProducto} onLibre={elegirLibre} />
-                  {libre && <div className="srtf-row-sub">Ítem libre (no mueve inventario)</div>}
-                </div>
-                <div className="c-cant"><span className="srtf-lbl-m">Cant.</span><input id={"qty-" + i.lid} type="number" min="0" step="any" className="srtf-input-qty" disabled={!lleno} value={i.cantidad} onChange={(e) => upd(i.lid, "cantidad", e.target.value)} /></div>
-                <div className="c-precio"><span className="srtf-lbl-m">Precio unit.</span><input id={"pr-" + i.lid} type="number" min="0" step="any" className="srtf-input-qty" disabled={!lleno} value={i.precioLista} onChange={(e) => upd(i.lid, "precioLista", e.target.value)} /></div>
-                <div className="c-desc"><span className="srtf-lbl-m">Desc. %</span><input type="number" min="0" max="100" step="any" className="srtf-input-qty" disabled={!lleno} value={i.descuentoPct} onChange={(e) => upd(i.lid, "descuentoPct", e.target.value)} /></div>
-                <div className="c-iva">
-                  <span className="srtf-lbl-m">IVA</span>
-                  <select className="srtf-input-qty" disabled={!lleno} value={i.ivaPct} onChange={(e) => upd(i.lid, "ivaPct", Number(e.target.value))}>
-                    {IVA_TARIFAS.map((x) => <option key={x} value={x}>{x}%</option>)}
-                  </select>
-                </div>
-                <div className="c-val">{lleno ? formatCOP(base) : ""}</div>
-                <div className="c-del"><button className="srtf-icon-btn" onClick={() => quitar(i.lid)} title="Quitar línea">✕</button></div>
+        <h3>Producto o servicio <span style={{ color: "#2563EB" }}>*</span></h3>
+        {items.map((i) => {
+          const libre = String(i.productoId).startsWith("libre-");
+          const base = Math.round(Number(i.cantidad) * Number(i.precioLista) * (1 - (Number(i.descuentoPct) || 0) / 100));
+          const sub = [i.codigo, `IVA ${i.ivaPct}%`, Number(i.descuentoPct) ? `Desc. ${i.descuentoPct}%` : null, libre ? "Ítem libre" : null].filter(Boolean).join(" · ");
+          return (
+            <div className="srtf-item" key={i.lid}>
+              <div className="srtf-item-main">
+                <div className="srtf-item-nom">{i.nombre}</div>
+                <div className="srtf-item-sub">{sub}</div>
               </div>
-            );
-          })}
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10, flexWrap: "wrap" }}>
-          <button className="srtf-btn-secondary" onClick={agregarLinea}>+ Agregar línea</button>
-          <span className="srtf-row-sub">{llenas.length} producto(s) en la factura</span>
-        </div>
+              <div className="srtf-item-val">
+                <div className="srtf-item-tot">{fmtMoneda(base)}</div>
+                <div className="srtf-item-calc">{i.cantidad} × {fmtMoneda(i.precioLista)}</div>
+              </div>
+              <div className="srtf-item-menu">
+                <button className="srtf-item-dots" aria-label="Opciones del producto" onClick={() => setMenuId(menuId === i.lid ? null : i.lid)}>⋮</button>
+                {menuId === i.lid && (
+                  <>
+                    <div className="srtf-item-overlay" onClick={() => setMenuId(null)} />
+                    <div className="srtf-item-popup">
+                      <button onClick={() => { setMenuId(null); setModal({ inicial: i, k: uid() }); }}>✎ Editar</button>
+                      <button style={{ color: "#B3261E" }} onClick={() => quitar(i.lid)}>🗑 Eliminar</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        <button className="srtf-addbtn" onClick={() => setModal({ inicial: null, k: uid() })}>+ Agrega un producto o servicio</button>
       </div>
+
+      {modal && (
+        <ItemFacturaModal key={modal.k} indice={indice} inicial={modal.inicial} existentes={items} disponible={disponible} ivaDefault={ivaDefault} onGuardar={guardarItem} onCerrar={() => setModal(null)} />
+      )}
 
       <div className="srtf-twocol">
         <div className="srtf-card">
@@ -7411,40 +7446,33 @@ const css = `
 .srtf-navitem { display:flex; align-items:center; gap:10px; text-align:left; background:transparent; border:none; color:#C3CDD3; padding:10px 10px; border-radius:6px; font-size:13.5px; cursor:pointer; }
 .srtf-navitem:hover { background:#1F2E3B; }
 .srtf-navitem.active { background:#2563EB; color:#FFFFFF; font-weight:600; }
-.srtf-combo { position:relative; }
-.srtf-combo-lista { position:absolute; z-index:25; left:0; top:calc(100% + 4px); min-width:min(560px, 92vw); max-height:320px; overflow-y:auto; background:#fff; border:1px solid #C9D1D6; border-radius:8px; box-shadow:0 10px 28px rgba(11,31,58,0.22); }
+.srtf-itemmodal { max-width:600px; display:flex; flex-direction:column; }
+.srtf-itemlista { max-height:min(52vh, 420px); overflow-y:auto; border:1px solid #D8DEE2; border-radius:8px; margin-top:2px; }
 .srtf-combo-info { padding:7px 12px; font-size:12px; color:#6B7A85; background:#F6F8F9; border-bottom:1px solid #E3E8EB; position:sticky; top:0; }
-.srtf-combo-item { display:grid; grid-template-columns:96px 1fr auto; gap:10px; align-items:center; padding:8px 12px; cursor:pointer; border-bottom:1px solid #F0F3F5; font-size:13.5px; }
+.srtf-combo-item { display:grid; grid-template-columns:96px 1fr auto; gap:10px; align-items:center; padding:9px 12px; cursor:pointer; border-bottom:1px solid #F0F3F5; font-size:13.5px; }
 .srtf-combo-item.activo { background:#EAF1FE; }
 .srtf-combo-cod { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:#2563EB; font-weight:600; overflow:hidden; text-overflow:ellipsis; }
 .srtf-combo-nom { color:#182228; }
 .srtf-combo-meta { font-size:12px; color:#5F717C; white-space:nowrap; }
 .srtf-combo-libre { display:block; color:#2563EB; font-size:13px; }
-.srtf-lineas { margin-top:6px; }
-.srtf-linea-head, .srtf-linea { display:grid; grid-template-columns:30px 112px minmax(240px,1fr) 80px 116px 74px 80px 112px 34px; gap:8px; align-items:center; }
-.srtf-linea-head { font-size:12px; color:#6B7A85; font-weight:600; padding:0 0 6px; border-bottom:1.5px solid #D8DEE2; }
-.srtf-linea { padding:8px 0; border-bottom:1px solid #EEF2F4; }
-.srtf-linea .srtf-input-qty { width:100%; box-sizing:border-box; margin:0; }
-.srtf-linea input:disabled, .srtf-linea select:disabled { background:#F3F5F6; }
-.srtf-linea-cod { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px; color:#2563EB; font-weight:600; word-break:break-all; }
-.srtf-linea .c-num { color:#8894A0; font-size:12px; text-align:center; }
-.srtf-linea .c-val { text-align:right; font-weight:600; }
-.srtf-lbl-m { display:none; font-size:11px; color:#6B7A85; margin-bottom:2px; }
+.srtf-item { display:grid; grid-template-columns:1fr auto 28px; gap:12px; align-items:start; padding:14px 0; border-bottom:1px solid #EEF2F4; }
+.srtf-item-nom { font-size:16px; font-weight:700; color:#2B3A4A; line-height:1.25; overflow-wrap:anywhere; }
+.srtf-item-sub { font-size:13px; color:#9AA6B5; margin-top:4px; }
+.srtf-item-val { text-align:right; white-space:nowrap; }
+.srtf-item-tot { font-size:17px; font-weight:700; color:#0F1A24; }
+.srtf-item-calc { font-size:13px; color:#9AA6B5; margin-top:4px; }
+.srtf-item-menu { position:relative; }
+.srtf-item-dots { background:none; border:none; font-size:22px; line-height:1; color:#8B98A8; cursor:pointer; padding:0 6px; }
+.srtf-item-overlay { position:fixed; inset:0; z-index:40; }
+.srtf-item-popup { position:absolute; right:0; top:28px; z-index:41; background:#fff; border:1px solid #D8DEE2; border-radius:8px; box-shadow:0 8px 22px rgba(11,31,58,0.18); min-width:140px; overflow:hidden; }
+.srtf-item-popup button { display:block; width:100%; text-align:left; background:none; border:none; padding:10px 14px; font-size:14px; cursor:pointer; }
+.srtf-item-popup button:hover { background:#F3F6FA; }
+.srtf-addbtn { display:block; width:100%; margin-top:14px; padding:20px 12px; border:none; border-radius:16px; background:#F0F4F9; color:#2563EB; font-size:17px; font-weight:700; cursor:pointer; }
+.srtf-addbtn:hover { background:#E6EDF7; }
 @media (max-width: 820px) {
-  .srtf-linea-head { display:none; }
-  .srtf-linea { grid-template-columns:repeat(6, 1fr); gap:8px; border:1px solid #D8DEE2; border-radius:10px; padding:10px; margin-top:10px; background:#FBFCFD; }
-  .srtf-linea .c-num { grid-column:1 / 4; text-align:left; font-weight:600; }
-  .srtf-linea .c-del { grid-column:4 / 7; text-align:right; grid-row:1; }
-  .srtf-linea .c-num, .srtf-linea .c-del { grid-row:1; }
-  .srtf-linea .c-prod { grid-column:1 / 7; grid-row:2; }
-  .srtf-linea .c-cod { grid-column:1 / 4; grid-row:3; }
-  .srtf-linea .c-cant { grid-column:4 / 7; grid-row:3; }
-  .srtf-linea .c-precio, .srtf-linea .c-desc, .srtf-linea .c-iva { grid-column:span 2; grid-row:4; }
-  .srtf-linea .c-val { grid-column:1 / 7; grid-row:5; font-size:15px; }
-  .srtf-lbl-m { display:block; }
-  .srtf-combo-lista { min-width:0; width:100%; max-height:260px; }
   .srtf-combo-item { grid-template-columns:1fr auto; }
   .srtf-combo-cod { grid-column:1 / 3; }
+  .srtf-itemmodal .srtf-formgrid { grid-template-columns:1fr 1fr; }
 }
 .srtf-navparent { width:100%; }
 .srtf-navsub { width:100%; padding-left:30px; font-size:13px; }
@@ -7499,8 +7527,8 @@ const css = `
 .srtf-cell-warn { color:#C0432F; font-weight:700; }
 .srtf-cell-ok { color:#2F8F6B; font-weight:700; }
 .srtf-btn-primary { background:#2563EB; color:#FFFFFF; border:none; padding:10px 18px; border-radius:6px; font-size:13.5px; font-weight:600; cursor:pointer; }
-.srtf-btn-primary:disabled { background:#EFE0C6; color:#B79A6C; cursor:not-allowed; }
-.srtf-btn-primary:hover { background:#C97E19; }
+.srtf-btn-primary:disabled { background:#C9D6EE; color:#7B8DB0; cursor:not-allowed; }
+.srtf-btn-primary:hover { background:#1D4ED8; }
 .srtf-btn-secondary { background:#fff; color:#182228; border:1px solid #D8DEE2; padding:10px 16px; border-radius:6px; font-size:13.5px; font-weight:500; cursor:pointer; }
 .srtf-btn-secondary:disabled { opacity:0.5; cursor:not-allowed; }
 .srtf-icon-btn { background:transparent; border:1px solid #D8DEE2; border-radius:6px; width:28px; height:28px; cursor:pointer; color:#55636B; }
@@ -7527,7 +7555,7 @@ const css = `
 .srtf-switch-thumb { position:absolute; top:3px; left:3px; width:18px; height:18px; background:#fff; border-radius:50%; transition:left .15s; box-shadow:0 1px 2px rgba(0,0,0,0.2); }
 .srtf-switch input:checked + .srtf-switch-track { background:#2563EB; }
 .srtf-switch input:checked + .srtf-switch-track .srtf-switch-thumb { left:23px; }
-.srtf-linklike { background:none; border:none; padding:0; color:#C97E19; text-decoration:underline; cursor:pointer; font-size:inherit; }
+.srtf-linklike { background:none; border:none; padding:0; color:#1D4ED8; text-decoration:underline; cursor:pointer; font-size:inherit; }
 .srtf-login-wrap { display:flex; align-items:center; justify-content:center; min-height:100vh; width:100%; background:#EEF1F2; }
 .srtf-login-card { background:#fff; border:1px solid #D8DEE2; border-radius:10px; padding:28px; width:100%; max-width:360px; }
 .srtf-userbadge { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 8px; margin-top:6px; border-top:1px solid #2C3E4D; color:#E7ECEF; }
@@ -7578,7 +7606,7 @@ const css = `
 .srtf-toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#182228; color:#fff; padding:11px 18px; border-radius:8px; font-size:13px; z-index:100; }
 .srtf-toast.error { background:#791F1F; }
 
-.srtf-lastinvoice { display:flex; justify-content:space-between; align-items:center; gap:14px; background:#EAF1FE; border-color:#EFD9B0; }
+.srtf-lastinvoice { display:flex; justify-content:space-between; align-items:center; gap:14px; background:#EAF1FE; border-color:#C9D6EE; }
 
 .srtf-tirilla { background:#fff; width:302px; max-width:100%; margin:0 auto; padding:14px 12px; font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; color:#182228; font-size:12px; line-height:1.5; }
 .srtf-tirilla-empresa { text-align:center; font-size:15px; font-weight:800; text-transform:uppercase; letter-spacing:0.5px; }
