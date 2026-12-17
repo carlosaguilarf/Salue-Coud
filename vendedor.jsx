@@ -144,6 +144,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
   }
 
   const estadoDe = (p) => (estados[p.id] && estados[p.id].estado) || "pendiente";
+  const ETQ = { pendiente: "Pendiente", porSeparar: "En bodega · por separar", enSeparacion: "En bodega · separando", despachado: "Despachado", facturado: "Facturado", rechazado: "Rechazado" };
 
   return (
     <div className="v-app">
@@ -222,7 +223,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
                   <div><strong>{p.numero}</strong><div className="v-sub">{p.fecha} {p.hora} · {p.clienteNombre}</div></div>
                   <div style={{ textAlign: "right" }}>
                     <div className="v-itot">{moneda((p.items || []).reduce((s, i) => s + Math.round(i.cantidad * i.precio), 0))}</div>
-                    <span className={"v-est " + estadoDe(p)}>{estadoDe(p)}{estados[p.id] && estados[p.id].numero ? " · " + estados[p.id].numero : ""}</span>
+                    <span className={"v-est " + estadoDe(p)}>{ETQ[estadoDe(p)] || estadoDe(p)}{estados[p.id] && estados[p.id].numero ? " · " + estados[p.id].numero : ""}</span>
                   </div>
                 </div>
                 {abierto === p.id && <div className="v-det">{(p.items || []).map((i, k) => <div key={k}>{i.cantidad} × {i.nombre}</div>)}{p.notas && <div className="v-sub">Notas: {p.notas}</div>}</div>}
@@ -267,7 +268,7 @@ const CSS = `
 .v-ped{padding:12px 0;border-bottom:1px solid #EEF2F4;cursor:pointer}
 .v-det{margin-top:8px;font-size:14px}
 .v-est{font-size:12px;font-weight:700;text-transform:uppercase}
-.v-est.pendiente{color:#B26B00}.v-est.facturado{color:#1B7F3B}.v-est.rechazado{color:#B3261E}
+.v-est.pendiente{color:#8B98A8}.v-est.porSeparar{color:#D93025}.v-est.enSeparacion{color:#C98A00}.v-est.despachado{color:#1B9E4B}.v-est.facturado{color:#2563EB}.v-est.rechazado{color:#B3261E}
 .v-back{position:fixed;inset:0;background:rgba(10,20,35,.5);z-index:50;display:flex;align-items:center;justify-content:center;padding:12px}
 .v-modal{background:#fff;border-radius:14px;padding:16px;width:100%;max-width:560px;max-height:92vh;display:flex;flex-direction:column}
 .v-modal h3{margin:0 0 10px}
