@@ -62,6 +62,12 @@ export function instalarAlmacen() {
       throw new Error("No se pudo guardar tras varios intentos");
     },
     async delete() { return null; },
+    // Lista de vendedores registrados (solo la puede leer el administrador).
+    async vendedores() {
+      const { data, error } = await supabase.from("perfiles").select("user_id,nombre,rol").eq("rol", "vendedor");
+      if (error) return [];
+      return data || [];
+    },
     // Lista las llaves que empiezan con un prefijo (la usa el administrador para leer los pedidos de los vendedores).
     async list(prefix) {
       if (!prefix) return { keys: [] };
