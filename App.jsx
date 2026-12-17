@@ -274,6 +274,36 @@ async function testStorage() {
 // El estado (facturado / rechazado) lo guarda el administrador en "srtf-pedidos-estado" y el vendedor solo lo lee.
 const KEY_PEDIDOS_ESTADO = "srtf-pedidos-estado";
 const KEY_CATALOGO = "srtf-catalogo";
+const KEY_PICKING = "srtf-picking"; // detalle de la separación (solo administrador/bodega; el vendedor no tiene acceso)
+const ESTADOS_PED = {
+  pendiente: { label: "Sin enviar a bodega", color: "#8B98A8" },
+  porSeparar: { label: "Pendiente por separar", color: "#D93025" },
+  enSeparacion: { label: "En separación", color: "#E8A200" },
+  despachado: { label: "Despachado", color: "#1B9E4B" },
+  facturado: { label: "Facturado", color: "#2563EB" },
+  rechazado: { label: "Rechazado", color: "#B3261E" },
+};
+function Semaforo({ estado }) {
+  const luces = [["porSeparar", "r"], ["enSeparacion", "a"], ["despachado", "v"]];
+  const info = ESTADOS_PED[estado] || ESTADOS_PED.pendiente;
+  const enFlujo = luces.some(([k]) => k === estado);
+  return (
+    <span className="srtf-sem">
+      {enFlujo || estado === "pendiente" ? (
+        <span className="srtf-luces">{luces.map(([k, c]) => <i key={k} className={"srtf-luz " + c + (k === estado ? " on" : "")} />)}</span>
+      ) : null}
+      <span style={{ color: info.color, fontWeight: 700 }}>{info.label}</span>
+    </span>
+  );
+}
+function haceCuanto(iso) {
+  if (!iso) return "";
+  const min = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (min < 1) return "ahora";
+  if (min < 60) return `hace ${min} min`;
+  if (min < 1440) return `hace ${Math.floor(min / 60)} h`;
+  return `hace ${Math.floor(min / 1440)} d`;
+}
 async function cargarPedidosVendedores() {
   let keys = [];
   try { const r = await window.storage.list("srtf-pedidos-"); keys = (r && r.keys) || []; } catch (e) { throw new Error("No se pudieron listar los pedidos"); }
@@ -284,13 +314,27 @@ async function cargarPedidosVendedores() {
     if (Array.isArray(arr)) for (const p of arr) if (p && p.id) todos.push(p);
   }
   const estados = await loadKey(KEY_PEDIDOS_ESTADO, {});
-  return todos.map((p) => ({ ...p, estado: (estados[p.id] && estados[p.id].estado) || "pendiente", facturaNumero: estados[p.id] ? estados[p.id].numero : null }))
-    .sort((a, b) => ((a.fecha || "") + (a.hora || "") < (b.fecha || "") + (b.hora || "") ? 1 : -1));
+  const picking = await loadKey(KEY_PICKING, {});
+  return todos.map((p) => {
+    const e = estados[p.id] || {};
+    return { ...p, estado: e.estado || "pendiente", facturaNumero: e.numero || null, enviadoBodega: e.enviadoBodega || null, despachadoEn: e.despachado || null, picking: picking[p.id] || null };
+  }).sort((a, b) => ((a.fecha || "") + (a.hora || "") < (b.fecha || "") + (b.hora || "") ? 1 : -1));
 }
+// Cambia el estado de un pedido conservando lo que ya tenía (fechas, número de factura…).
 async function marcarPedido(id, dato) {
   const estados = await loadKey(KEY_PEDIDOS_ESTADO, {});
-  estados[id] = { ...dato, actualizado: new Date().toISOString() };
+  estados[id] = { ...(estados[id] || {}), ...dato, actualizado: new Date().toISOString() };
   return saveKey(KEY_PEDIDOS_ESTADO, estados);
+}
+// Las escrituras de picking se hacen una tras otra para que dos toques seguidos no se pisen.
+let colaPicking = Promise.resolve();
+function guardarPicking(id, obj) {
+  colaPicking = colaPicking.then(async () => {
+    const m = await loadKey(KEY_PICKING, {});
+    m[id] = obj;
+    return saveKey(KEY_PICKING, m);
+  }).catch(() => false);
+  return colaPicking;
 }
 
 const TABS = [
@@ -302,6 +346,7 @@ const TABS = [
   { id: "dashboard", label: "Panel del día", icon: "▦", grupo: "Operación" },
   { id: "facturas", label: "Facturas de venta", icon: "🗂", grupo: "Operación" },
   { id: "pedidosvend", label: "Pedidos de vendedores", icon: "📥", grupo: "Operación" },
+  { id: "logistica", label: "Logística (bodega)", icon: "📦", grupo: "Operación" },
   { id: "devoluciones", label: "Devoluciones", icon: "↩", grupo: "Operación" },
   { id: "inventario", label: "Inventario", icon: "▤", grupo: "Operación" },
   { id: "compras", label: "Compras", icon: "▣", grupo: "Operación" },
@@ -833,6 +878,7 @@ export default function App() {
         {tab === "dashboard" && <Dashboard {...ctx} ventas={ventasNetas} />}
         {tab === "facturas" && <FacturasVenta {...ctx} />}
         {tab === "pedidosvend" && <PedidosVendedores {...ctx} />}
+        {tab === "logistica" && <Logistica {...ctx} />}
         {tab === "devoluciones" && <Devoluciones {...ctx} />}
         {tab === "inventario" && <Inventario {...ctx} />}
         {tab === "compras" && <Compras {...ctx} />}
@@ -2218,11 +2264,29 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
   }
   useEffect(() => { cargar(); }, []);
 
+  const EN_BODEGA = ["porSeparar", "enSeparacion"];
   const total = (p) => (p.items || []).reduce((s, i) => s + Math.round(Number(i.cantidad) * Number(i.precio)), 0);
-  const visibles = (lista || []).filter((p) => filtro === "todos" || p.estado === filtro);
-  const pendientes = (lista || []).filter((p) => p.estado === "pendiente").length;
+  const cuenta = (f) => (lista || []).filter(f).length;
+  const grupos = {
+    pendiente: (p) => p.estado === "pendiente" || EN_BODEGA.includes(p.estado),
+    preparado: (p) => p.estado === "despachado",
+    facturado: (p) => p.estado === "facturado",
+    rechazado: (p) => p.estado === "rechazado",
+    todos: () => true,
+  };
+  const visibles = (lista || []).filter(grupos[filtro]);
 
-  function facturar(p) {
+  // Líneas realmente separadas por bodega (solo lo que hay disponible).
+  function lineasPreparadas(p) {
+    const pk = p.picking && p.picking.items ? p.picking.items : {};
+    return (p.items || []).map((i) => {
+      const r = pk[i.productoId];
+      if (!r) return { ...i, solicitado: i.cantidad, separado: i.cantidad, estadoPick: "completo", obs: "" };
+      return { ...i, solicitado: i.cantidad, separado: r.estado === "eliminado" ? 0 : Number(r.separado) || 0, estadoPick: r.estado, obs: r.obs || "" };
+    });
+  }
+
+  function prepararCliente(p) {
     let clienteId = p.clienteId || "";
     if (!clienteId && p.clienteNuevo && p.clienteNuevo.nombre) {
       const n = p.clienteNuevo;
@@ -2235,8 +2299,26 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
         notify(`Cliente nuevo "${c.nombre}" creado desde el pedido`);
       }
     }
-    setPedidoFacturar({ ...p, clienteId });
+    return clienteId;
+  }
+  function facturar(p) {
+    setPedidoFacturar({ ...p, clienteId: prepararCliente(p) });
     irA("facturas");
+  }
+  function facturarPreparado(p) {
+    const lineas = lineasPreparadas(p).filter((l) => l.separado > 0);
+    if (lineas.length === 0) { notify("Bodega no separó ningún producto de este pedido: no hay nada que facturar.", "error"); return; }
+    const faltantes = lineasPreparadas(p).filter((l) => l.separado < l.solicitado)
+      .map((l) => `${l.nombre}: pedido ${l.solicitado}, despachado ${l.separado}${l.obs ? " (" + l.obs + ")" : ""}`);
+    const notas = [p.notas, faltantes.length ? "Faltantes: " + faltantes.join("; ") : ""].filter(Boolean).join(" · ");
+    setPedidoFacturar({ ...p, items: lineas.map((l) => ({ productoId: l.productoId, nombre: l.nombre, codigo: l.codigo, unidad: l.unidad, cantidad: l.separado, precio: l.precio })), notas, clienteId: prepararCliente(p) });
+    irA("facturas");
+  }
+  async function preparar(p) {
+    const ok = await marcarPedido(p.id, { estado: "porSeparar", enviadoBodega: new Date().toISOString() });
+    if (!ok) { notify("No se pudo enviar a bodega", "error"); return; }
+    notify(`Pedido ${p.numero} enviado a bodega`);
+    irA("logistica");
   }
   async function rechazar(p) {
     if (!window.confirm(`¿Rechazar el pedido ${p.numero}? No se factura y el vendedor lo verá como rechazado.`)) return;
@@ -2245,43 +2327,244 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
     cargar();
   }
 
+  const pestanas = [["pendiente", "Pendientes", cuenta(grupos.pendiente)], ["preparado", "Preparados", cuenta(grupos.preparado)], ["facturado", "Facturados", null], ["rechazado", "Rechazados", null], ["todos", "Todos", null]];
+
   return (
     <div>
-      <PageHeader title="Pedidos de vendedores" subtitle={lista ? `${pendientes} pendiente(s) por facturar` : "Cargando…"}
+      <PageHeader title="Pedidos de vendedores" subtitle={lista ? `${cuenta((p) => p.estado === "pendiente")} por revisar · ${cuenta((p) => EN_BODEGA.includes(p.estado))} en bodega · ${cuenta((p) => p.estado === "despachado")} listos para facturar` : "Cargando…"}
         action={<button className="srtf-btn-secondary" onClick={cargar} disabled={cargando}>{cargando ? "Actualizando…" : "↻ Actualizar"}</button>} />
       <div className="srtf-card">
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-          {[["pendiente", "Pendientes"], ["facturado", "Facturados"], ["rechazado", "Rechazados"], ["todos", "Todos"]].map(([k, l]) => (
-            <button key={k} className={filtro === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltro(k)}>{l}</button>
+          {pestanas.map(([k, l, n]) => (
+            <button key={k} className={filtro === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltro(k)}>{l}{n ? ` (${n})` : ""}</button>
           ))}
         </div>
         {error && <p className="srtf-hint" style={{ color: "#B3261E" }}>{error}. Si es la primera vez, ejecuta el archivo 02_vendedores.sql en Supabase.</p>}
         {lista && visibles.length === 0 && <p className="srtf-hint">No hay pedidos en esta lista.</p>}
-        {visibles.map((p) => (
-          <div key={p.id} className="srtf-item" style={{ gridTemplateColumns: "1fr auto" }}>
-            <div className="srtf-item-main" onClick={() => setAbierto(abierto === p.id ? null : p.id)} style={{ cursor: "pointer" }}>
-              <div className="srtf-item-nom">{p.numero} · {p.clienteNombre || (p.clienteNuevo && p.clienteNuevo.nombre) || "Sin cliente"}{!p.clienteId && p.clienteNuevo ? " (cliente nuevo)" : ""}</div>
-              <div className="srtf-item-sub">{p.fecha} {p.hora} · {p.vendedorNombre || "Vendedor"} · {(p.items || []).length} producto(s) · <span style={{ color: p.estado === "pendiente" ? "#B26B00" : p.estado === "facturado" ? "#1B7F3B" : "#B3261E", fontWeight: 600 }}>{p.estado}{p.facturaNumero ? ` (${p.facturaNumero})` : ""}</span></div>
-              {abierto === p.id && (
-                <div style={{ marginTop: 8, fontSize: 13.5 }}>
-                  {(p.items || []).map((i, k) => <div key={k}>{i.cantidad} × {i.nombre} <span className="srtf-row-sub">({i.codigo}) · {formatCOP(i.precio)}</span></div>)}
-                  {p.notas && <div style={{ marginTop: 6 }}><strong>Notas:</strong> {p.notas}</div>}
-                  {p.clienteNuevo && !p.clienteId && <div className="srtf-row-sub" style={{ marginTop: 6 }}>Cliente nuevo: NIT {p.clienteNuevo.nit || "—"} · {p.clienteNuevo.telefono || "sin teléfono"} · {p.clienteNuevo.direccion || "sin dirección"}</div>}
+        {visibles.map((p) => {
+          const lineas = p.estado === "despachado" || p.estado === "facturado" ? lineasPreparadas(p) : null;
+          const totalPrep = lineas ? lineas.reduce((s, l) => s + Math.round(l.separado * l.precio), 0) : null;
+          return (
+            <div key={p.id} className="srtf-item" style={{ gridTemplateColumns: "1fr auto" }}>
+              <div className="srtf-item-main" onClick={() => setAbierto(abierto === p.id ? null : p.id)} style={{ cursor: "pointer" }}>
+                <div className="srtf-item-nom">{p.numero} · {p.clienteNombre || (p.clienteNuevo && p.clienteNuevo.nombre) || "Sin cliente"}{!p.clienteId && p.clienteNuevo ? " (cliente nuevo)" : ""}</div>
+                <div className="srtf-item-sub">{p.fecha} {p.hora} · {p.vendedorNombre || "Vendedor"} · {(p.items || []).length} producto(s)</div>
+                <div style={{ marginTop: 6, fontSize: 13 }}>
+                  <Semaforo estado={p.estado} />{p.facturaNumero ? ` · ${p.facturaNumero}` : ""}
+                  {EN_BODEGA.includes(p.estado) && p.enviadoBodega ? <span className="srtf-item-sub"> · enviado {haceCuanto(p.enviadoBodega)}</span> : null}
+                  {p.estado === "despachado" && p.picking ? <span className="srtf-item-sub"> · {p.picking.bultos || 0} bulto(s) · {p.picking.responsable || ""}</span> : null}
                 </div>
-              )}
-            </div>
-            <div style={{ textAlign: "right" }}>
-              <div className="srtf-item-tot">{formatCOP(total(p))}</div>
-              <div className="srtf-item-calc">antes de IVA</div>
-              {p.estado === "pendiente" && (
-                <div style={{ marginTop: 8, display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                  <button className="srtf-btn-secondary" onClick={() => rechazar(p)}>Rechazar</button>
-                  <button className="srtf-btn-primary" onClick={() => facturar(p)}>Facturar</button>
+                {abierto === p.id && (
+                  <div style={{ marginTop: 8, fontSize: 13.5 }}>
+                    {lineas ? lineas.map((l, k) => (
+                      <div key={k} style={{ opacity: l.estadoPick === "eliminado" ? 0.55 : 1, textDecoration: l.estadoPick === "eliminado" ? "line-through" : "none" }}>
+                        {l.separado} / {l.solicitado} × {l.nombre}
+                        {l.separado < l.solicitado && <span style={{ color: "#B3261E", fontWeight: 600 }}> · {l.estadoPick === "eliminado" ? "eliminado" : l.separado === 0 ? "sin stock" : "parcial"}{l.obs ? ": " + l.obs : ""}</span>}
+                      </div>
+                    )) : (p.items || []).map((i, k) => <div key={k}>{i.cantidad} × {i.nombre} <span className="srtf-row-sub">({i.codigo}) · {formatCOP(i.precio)}</span></div>)}
+                    {p.notas && <div style={{ marginTop: 6 }}><strong>Notas del vendedor:</strong> {p.notas}</div>}
+                    {p.picking && p.picking.notaEmpaque && <div style={{ marginTop: 4 }}><strong>Nota de bodega:</strong> {p.picking.notaEmpaque}</div>}
+                    {p.clienteNuevo && !p.clienteId && <div className="srtf-row-sub" style={{ marginTop: 6 }}>Cliente nuevo: NIT {p.clienteNuevo.nit || "—"} · {p.clienteNuevo.telefono || "sin teléfono"} · {p.clienteNuevo.direccion || "sin dirección"}</div>}
+                  </div>
+                )}
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div className="srtf-item-tot">{formatCOP(totalPrep != null ? totalPrep : total(p))}</div>
+                <div className="srtf-item-calc">{totalPrep != null ? "preparado, antes de IVA" : "antes de IVA"}</div>
+                <div style={{ marginTop: 8, display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                  {p.estado === "pendiente" && (
+                    <>
+                      <button className="srtf-btn-secondary" onClick={() => rechazar(p)}>Rechazar</button>
+                      <button className="srtf-btn-secondary" onClick={() => facturar(p)}>Facturar</button>
+                      <button className="srtf-btn-primary" onClick={() => preparar(p)}>Preparar</button>
+                    </>
+                  )}
+                  {EN_BODEGA.includes(p.estado) && <button className="srtf-btn-secondary" onClick={() => irA("logistica")}>Ver en Logística</button>}
+                  {p.estado === "despachado" && <button className="srtf-btn-primary" onClick={() => facturarPreparado(p)}>Facturar lo preparado</button>}
                 </div>
-              )}
+              </div>
             </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Módulo de bodega: picking (separar) y packing (empacar) de los pedidos enviados con "Preparar".
+function Logistica({ vendedorActual, notify }) {
+  const [lista, setLista] = useState(null);
+  const [error, setError] = useState("");
+  const [filtro, setFiltro] = useState("activos");
+  const [pid, setPid] = useState(null);
+  const [pk, setPk] = useState(null);
+  const [cargando, setCargando] = useState(false);
+  const quien = vendedorActual ? vendedorActual.nombre : "";
+
+  async function cargar() {
+    setCargando(true); setError("");
+    try { setLista((await cargarPedidosVendedores()).filter((p) => ["porSeparar", "enSeparacion", "despachado"].includes(p.estado) || (p.estado === "facturado" && p.picking))); }
+    catch (e) { setError(String((e && e.message) || e)); }
+    setCargando(false);
+  }
+  useEffect(() => { cargar(); }, []);
+
+  const pedido = lista && pid ? lista.find((p) => p.id === pid) : null;
+  const nuevoPk = (p) => ({ items: Object.fromEntries((p.items || []).map((i) => [i.productoId, { estado: "pendiente", separado: 0, obs: "" }])), bultos: "", notaEmpaque: "", responsable: quien, iniciado: null, finalizado: null });
+
+  function abrir(p) { setPid(p.id); setPk(p.picking && p.picking.items ? p.picking : nuevoPk(p)); }
+  function cambiarEstadoLocal(id, estado) { setLista((l) => l.map((p) => (p.id === id ? { ...p, estado } : p))); }
+
+  async function iniciar() {
+    const n = { ...pk, iniciado: new Date().toISOString(), responsable: pk.responsable || quien };
+    setPk(n); cambiarEstadoLocal(pedido.id, "enSeparacion");
+    await guardarPicking(pedido.id, n);
+    await marcarPedido(pedido.id, { estado: "enSeparacion" });
+  }
+  function persistir(n) { guardarPicking(pedido.id, n); setLista((l) => l.map((p) => (p.id === pedido.id ? { ...p, picking: n } : p))); }
+  function editar(prodId, patch, guardar) {
+    const sol = Number(pedido.items.find((i) => i.productoId === prodId).cantidad);
+    let it = { ...pk.items[prodId], ...patch };
+    if ("separado" in patch) {
+      const n = Math.max(0, Math.min(sol, Number(patch.separado) || 0));
+      it.separado = patch.separado === "" ? "" : n;
+      it.estado = patch.separado === "" ? "pendiente" : n === sol ? "completo" : n === 0 ? "sinStock" : "parcial";
+    }
+    const n = { ...pk, items: { ...pk.items, [prodId]: it } };
+    setPk(n);
+    if (guardar) persistir(n);
+    if (pedido.estado === "porSeparar" && !pk.iniciado) { const m = { ...n, iniciado: new Date().toISOString(), responsable: n.responsable || quien }; setPk(m); cambiarEstadoLocal(pedido.id, "enSeparacion"); guardarPicking(pedido.id, m); marcarPedido(pedido.id, { estado: "enSeparacion" }); }
+  }
+  const accion = {
+    completo: (i) => editar(i.productoId, { separado: Number(i.cantidad), estado: "completo" }, true),
+    sinStock: (i) => editar(i.productoId, { separado: 0, estado: "sinStock", obs: pk.items[i.productoId].obs || "Sin existencia" }, true),
+    eliminar: (i) => editar(i.productoId, { separado: 0, estado: "eliminado" }, true),
+    restaurar: (i) => editar(i.productoId, { separado: 0, estado: "pendiente" }, true),
+  };
+
+  const items = pedido ? pedido.items || [] : [];
+  const resumen = useMemo(() => {
+    const r = { completo: 0, parcial: 0, sinStock: 0, eliminado: 0, pendiente: 0 };
+    if (pk && pedido) for (const i of items) r[(pk.items[i.productoId] || { estado: "pendiente" }).estado]++;
+    return r;
+  }, [pk, pedido]);
+  const resueltos = items.length - resumen.pendiente;
+  const bloqueado = pedido && pedido.estado !== "porSeparar" && pedido.estado !== "enSeparacion";
+
+  async function finalizar() {
+    for (const i of items) {
+      const r = pk.items[i.productoId];
+      if (r.estado === "pendiente") { notify(`Falta resolver "${i.nombre}": márcalo completo, parcial, sin stock o elimínalo`, "error"); return; }
+      if (["parcial", "sinStock", "eliminado"].includes(r.estado) && !String(r.obs || "").trim()) { notify(`Escribe la observación de "${i.nombre}" (por qué no se separó completo)`, "error"); return; }
+    }
+    const separadas = items.reduce((s, i) => s + (Number(pk.items[i.productoId].separado) || 0), 0);
+    if (separadas > 0 && !(Number(pk.bultos) >= 1)) { notify("Indica cuántos bultos o cajas se empacaron", "error"); return; }
+    const n = { ...pk, finalizado: new Date().toISOString(), responsable: pk.responsable || quien };
+    await guardarPicking(pedido.id, n);
+    const ok = await marcarPedido(pedido.id, { estado: "despachado", despachado: n.finalizado });
+    if (!ok) { notify("No se pudo guardar el despacho", "error"); return; }
+    notify(`Pedido ${pedido.numero} despachado. Ya aparece en Preparados para facturar`);
+    setPid(null); setPk(null); cargar();
+  }
+
+  // ---------- lista de pedidos ----------
+  if (!pedido) {
+    const f = (p) => (filtro === "activos" ? ["porSeparar", "enSeparacion"].includes(p.estado) : filtro === "despachados" ? p.estado === "despachado" : true);
+    const visibles = (lista || []).filter(f);
+    const nPor = (lista || []).filter((p) => p.estado === "porSeparar").length, nEn = (lista || []).filter((p) => p.estado === "enSeparacion").length;
+    return (
+      <div>
+        <PageHeader title="Logística · picking y packing" subtitle={lista ? `🔴 ${nPor} por separar · 🟡 ${nEn} en separación` : "Cargando…"}
+          action={<button className="srtf-btn-secondary" onClick={cargar} disabled={cargando}>{cargando ? "Actualizando…" : "↻ Actualizar"}</button>} />
+        <div className="srtf-card">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            {[["activos", "Por separar y en separación"], ["despachados", "Despachados"], ["todos", "Todos"]].map(([k, l]) => (
+              <button key={k} className={filtro === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltro(k)}>{l}</button>
+            ))}
           </div>
-        ))}
+          {error && <p className="srtf-hint" style={{ color: "#B3261E" }}>{error}</p>}
+          {lista && visibles.length === 0 && <p className="srtf-hint">No hay pedidos para separar. Los pedidos llegan aquí cuando pulsas “Preparar” en Pedidos de vendedores.</p>}
+          {visibles.map((p) => {
+            const hechos = p.picking && p.picking.items ? Object.values(p.picking.items).filter((x) => x.estado !== "pendiente").length : 0;
+            return (
+              <div key={p.id} className="srtf-item" style={{ gridTemplateColumns: "1fr auto", cursor: "pointer" }} onClick={() => abrir(p)}>
+                <div>
+                  <div className="srtf-item-nom">{p.numero} · {p.clienteNombre || "Sin cliente"}</div>
+                  <div className="srtf-item-sub">{p.vendedorNombre} · {(p.items || []).length} ítem(s) · enviado {haceCuanto(p.enviadoBodega)}</div>
+                  <div style={{ marginTop: 6, fontSize: 13 }}><Semaforo estado={p.estado} /></div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div className="srtf-item-tot">{hechos}/{(p.items || []).length}</div>
+                  <div className="srtf-item-calc">ítems resueltos</div>
+                  <button className="srtf-btn-primary" style={{ marginTop: 8 }}>{p.estado === "despachado" || p.estado === "facturado" ? "Ver" : p.estado === "porSeparar" ? "Empezar" : "Continuar"}</button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- pantalla de picking de un pedido ----------
+  return (
+    <div>
+      <PageHeader title={`Picking · ${pedido.numero}`} subtitle={`${pedido.clienteNombre || "Sin cliente"} · vendedor: ${pedido.vendedorNombre || "—"}`}
+        action={<button className="srtf-btn-secondary" onClick={() => { setPid(null); setPk(null); cargar(); }}>← Volver a la lista</button>} />
+      <div className="srtf-card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <Semaforo estado={pedido.estado} />
+          <div style={{ fontSize: 13.5 }}>{resueltos}/{items.length} ítems resueltos</div>
+          {pedido.estado === "porSeparar" && <button className="srtf-btn-primary" onClick={iniciar}>Iniciar separación</button>}
+        </div>
+        <div className="srtf-progreso"><div style={{ width: (items.length ? (resueltos / items.length) * 100 : 0) + "%" }} /></div>
+        {pedido.notas && <p className="srtf-hint" style={{ marginTop: 14 }}><strong>Notas del vendedor:</strong> {pedido.notas}</p>}
+        {bloqueado && <p className="srtf-hint" style={{ marginTop: 10 }}>Este pedido ya fue despachado: solo lectura.</p>}
+      </div>
+
+      <div className="srtf-card">
+        {items.map((i) => {
+          const r = pk.items[i.productoId] || { estado: "pendiente", separado: 0, obs: "" };
+          const color = { completo: "#1B9E4B", parcial: "#E8A200", sinStock: "#D93025", eliminado: "#8B98A8", pendiente: "#D8DEE2" }[r.estado];
+          return (
+            <div key={i.productoId} className="srtf-pick" style={{ borderLeft: "5px solid " + color, opacity: r.estado === "eliminado" ? 0.6 : 1 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ minWidth: 0 }}>
+                  <div className="srtf-item-nom" style={{ textDecoration: r.estado === "eliminado" ? "line-through" : "none" }}>{i.nombre}</div>
+                  <div className="srtf-item-sub">{i.codigo} · pedido: <strong style={{ color: "#182228" }}>{i.cantidad} {i.unidad || "und"}</strong></div>
+                </div>
+                <div style={{ textAlign: "right", fontSize: 13, color }}><strong>{{ completo: "Completo", parcial: "Parcial", sinStock: "Sin stock", eliminado: "Eliminado", pendiente: "Por separar" }[r.estado]}</strong></div>
+              </div>
+              {!bloqueado && (
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+                  <label className="srtf-label" style={{ margin: 0 }}>Separado</label>
+                  <input type="number" min="0" max={i.cantidad} step="any" className="srtf-input" style={{ width: 90, marginBottom: 0 }} disabled={r.estado === "eliminado"} value={r.estado === "pendiente" && r.separado === 0 ? "" : r.separado}
+                    onFocus={(e) => e.target.select()} onChange={(e) => editar(i.productoId, { separado: e.target.value }, false)} onBlur={() => persistir(pk)} />
+                  <button className="srtf-btn-secondary" disabled={r.estado === "eliminado"} onClick={() => accion.completo(i)}>✔ Completo</button>
+                  <button className="srtf-btn-secondary" disabled={r.estado === "eliminado"} onClick={() => accion.sinStock(i)}>Sin stock</button>
+                  {r.estado === "eliminado"
+                    ? <button className="srtf-btn-secondary" onClick={() => accion.restaurar(i)}>↺ Restaurar</button>
+                    : <button className="srtf-btn-secondary" style={{ color: "#B3261E" }} onClick={() => accion.eliminar(i)}>✕ Eliminar del pedido</button>}
+                </div>
+              )}
+              {(bloqueado ? r.obs : true) && (
+                <input className="srtf-input" style={{ marginTop: 8, marginBottom: 0 }} disabled={bloqueado} placeholder={["parcial", "sinStock", "eliminado"].includes(r.estado) ? "Observación obligatoria: ¿por qué?" : "Observación (opcional)"}
+                  value={r.obs || ""} onChange={(e) => editar(i.productoId, { obs: e.target.value }, false)} onBlur={() => persistir(pk)} />
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="srtf-card">
+        <h3>Empaque (packing)</h3>
+        <div className="srtf-formgrid">
+          <div><label className="srtf-label">Bultos / cajas</label><input type="number" min="0" className="srtf-input" disabled={bloqueado} value={pk.bultos} onChange={(e) => setPk({ ...pk, bultos: e.target.value })} onBlur={() => persistir(pk)} /></div>
+          <div><label className="srtf-label">Responsable</label><input className="srtf-input" disabled={bloqueado} value={pk.responsable || ""} onChange={(e) => setPk({ ...pk, responsable: e.target.value })} onBlur={() => persistir(pk)} /></div>
+          <div style={{ gridColumn: "1 / -1" }}><label className="srtf-label">Nota de empaque / despacho</label><input className="srtf-input" disabled={bloqueado} placeholder="Ej.: frágil, entregar al transportador X…" value={pk.notaEmpaque || ""} onChange={(e) => setPk({ ...pk, notaEmpaque: e.target.value })} onBlur={() => persistir(pk)} /></div>
+        </div>
+        <div className="srtf-hint" style={{ marginTop: 10 }}>✔ {resumen.completo} completos · {resumen.parcial} parciales · {resumen.sinStock} sin stock · {resumen.eliminado} eliminados · {resumen.pendiente} por resolver</div>
+        {!bloqueado && <button className="srtf-btn-primary" style={{ marginTop: 8 }} disabled={resumen.pendiente > 0} onClick={finalizar}>Finalizar y despachar</button>}
       </div>
     </div>
   );
@@ -7612,6 +7895,15 @@ const css = `
 .srtf-item-popup { position:absolute; right:0; top:28px; z-index:41; background:#fff; border:1px solid #D8DEE2; border-radius:8px; box-shadow:0 8px 22px rgba(11,31,58,0.18); min-width:140px; overflow:hidden; }
 .srtf-item-popup button { display:block; width:100%; text-align:left; background:none; border:none; padding:10px 14px; font-size:14px; cursor:pointer; }
 .srtf-item-popup button:hover { background:#F3F6FA; }
+.srtf-sem { display:inline-flex; align-items:center; gap:8px; }
+.srtf-luces { display:inline-flex; gap:4px; background:#2B3A4A; padding:4px 6px; border-radius:10px; }
+.srtf-luz { width:11px; height:11px; border-radius:50%; background:#55637A; display:inline-block; }
+.srtf-luz.r.on { background:#FF4B3E; box-shadow:0 0 6px #FF4B3E; }
+.srtf-luz.a.on { background:#FFC21A; box-shadow:0 0 6px #FFC21A; }
+.srtf-luz.v.on { background:#2BD36B; box-shadow:0 0 6px #2BD36B; }
+.srtf-progreso { height:8px; background:#E3E8EB; border-radius:6px; margin-top:12px; overflow:hidden; }
+.srtf-progreso > div { height:100%; background:#2563EB; transition:width .25s; }
+.srtf-pick { padding:12px 12px 12px 14px; margin-bottom:10px; background:#FAFBFC; border-radius:8px; }
 .srtf-addbtn { display:block; width:100%; margin-top:14px; padding:20px 12px; border:none; border-radius:16px; background:#F0F4F9; color:#2563EB; font-size:17px; font-weight:700; cursor:pointer; }
 .srtf-addbtn:hover { background:#E6EDF7; }
 @media (max-width: 820px) {
