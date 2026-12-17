@@ -326,12 +326,65 @@ async function marcarPedido(id, dato) {
   estados[id] = { ...(estados[id] || {}), ...dato, actualizado: new Date().toISOString() };
   return saveKey(KEY_PEDIDOS_ESTADO, estados);
 }
+// ---- Reporte y metas de vendedores ----
+// El vendedor no puede leer las ventas del negocio. Por eso, el administrador publica para cada vendedor un resumen
+// de SUS ventas (srtf-reporte-<id>) que solo ese vendedor puede leer.
+const KEY_METAS = "srtf-metas";
+const keyReporte = (uid) => "srtf-reporte-" + uid;
+function armarReporteVendedor({ uid, nombre, ventas, pedidos, meta }) {
+  const ids = new Set(pedidos.filter((p) => p.vendedorId === uid).map((p) => p.id));
+  const d0 = new Date(); d0.setMonth(d0.getMonth() - 12);
+  const desde = d0.toISOString().slice(0, 8) + "01";
+  const dias = {}, clientes = {};
+  for (const v of ventas) {
+    if (!v.pedidoId || !ids.has(v.pedidoId) || (v.fecha || "") < desde) continue;
+    const neto = Number(v.total || 0) - Number(v.iva || 0);
+    const d = dias[v.fecha] || (dias[v.fecha] = { t: 0, n: 0 });
+    d.t += neto; d.n += 1;
+    const ck = v.clienteId || v.clienteNombre || "?";
+    const c = clientes[ck] || (clientes[ck] = { nombre: v.clienteNombre || "Cliente", total: 0, n: 0, ultima: "", prod: {} });
+    c.total += neto; c.n += 1; if ((v.fecha || "") > c.ultima) c.ultima = v.fecha;
+    for (const i of v.items || []) {
+      const k = i.productoId || i.nombre;
+      const p = c.prod[k] || (c.prod[k] = { nombre: i.nombre, codigo: i.codigo || "", cant: 0, monto: 0 });
+      p.cant += Number(i.cantidad) || 0; p.monto += Math.round(Number(i.cantidad) * Number(i.precio)) || 0;
+    }
+  }
+  for (const k of Object.keys(dias)) dias[k].t = Math.round(dias[k].t);
+  const lista = Object.values(clientes).sort((x, y) => y.total - x.total).slice(0, 60)
+    .map((c) => ({ nombre: c.nombre, total: Math.round(c.total), n: c.n, ultima: c.ultima, productos: Object.values(c.prod).sort((x, y) => y.monto - x.monto).slice(0, 6) }));
+  return { uid, nombre, meta: Number(meta) || 0, dias, clientes: lista, generado: new Date().toISOString() };
+}
+function ventasDelMes(dias, ym) { return Object.entries(dias || {}).reduce((s, [f, d]) => (f.startsWith(ym) ? s + d.t : s), 0); }
+const firmasReporte = new Map();
+async function publicarReportesVendedores(ventas, forzar) {
+  try {
+    const pedidos = await cargarPedidosVendedores();
+    const metas = await loadKey(KEY_METAS, {});
+    const uids = new Map();
+    for (const p of pedidos) if (p.vendedorId) uids.set(p.vendedorId, p.vendedorNombre || "");
+    const perf = window.storage.vendedores ? await window.storage.vendedores() : [];
+    for (const v of perf) uids.set(v.user_id, v.nombre || uids.get(v.user_id) || "");
+    for (const [uid, nombre] of uids) {
+      const rep = armarReporteVendedor({ uid, nombre, ventas, pedidos, meta: metas[uid] });
+      const firma = JSON.stringify({ ...rep, generado: 0 });
+      if (!forzar && firmasReporte.get(uid) === firma) continue;
+      await window.storage.set(keyReporte(uid), JSON.stringify(rep), SHARED, true);
+      firmasReporte.set(uid, firma);
+    }
+  } catch (e) { /* si falla, se reintenta en el próximo cambio de ventas */ }
+}
+// Si se elimina la factura de un pedido, el pedido vuelve a "Pendientes" con todas sus opciones (y se descarta la separación anterior).
+async function devolverPedidoAPendiente(id) {
+  await guardarPicking(id, null);
+  return marcarPedido(id, { estado: "pendiente", numero: null, fecha: null, enviadoBodega: null, despachado: null });
+}
 // Las escrituras de picking se hacen una tras otra para que dos toques seguidos no se pisen.
 let colaPicking = Promise.resolve();
 function guardarPicking(id, obj) {
   colaPicking = colaPicking.then(async () => {
     const m = await loadKey(KEY_PICKING, {});
-    m[id] = obj;
+    if (obj == null) delete m[id]; else m[id] = obj;
     return saveKey(KEY_PICKING, m);
   }).catch(() => false);
   return colaPicking;
@@ -508,6 +561,13 @@ export default function App() {
     }, 4000);
     return () => clearTimeout(t);
   }, [loading, productos, clientes]);
+
+  // Reporte y meta de cada vendedor: se actualiza unos segundos después de cada cambio en las facturas.
+  useEffect(() => {
+    if (loading) return;
+    const t = setTimeout(() => { publicarReportesVendedores(ventas, false); }, 7000);
+    return () => clearTimeout(t);
+  }, [loading, ventas]);
 
   useEffect(() => {
     const efectivo = usuarioActual || (usuarios.length <= 1 ? usuarios[0] : null);
@@ -1899,6 +1959,7 @@ function FacturasVenta({ ventas, persistVentas, productos, persistProductos, cli
       return item ? { ...p, stock: p.stock + item.cantidad } : p;
     }));
     persistVentas(ventas.filter((x) => x.id !== v.id));
+    if (v.pedidoId) devolverPedidoAPendiente(v.pedidoId);
     if (v.cotizacionId) {
       persistCotizaciones(cotizaciones.map((c) => (c.id === v.cotizacionId ? { ...c, estado: "pendiente", ventaId: null } : c)));
     }
@@ -2249,7 +2310,65 @@ function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault,
   );
 }
 
-function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFacturar, irA, notify }) {
+function MetasVendedores({ ventas, notify }) {
+  const [filas, setFilas] = useState(null);
+  const [metas, setMetas] = useState({});
+  const [guardando, setGuardando] = useState("");
+  const ym = todayISO().slice(0, 7);
+  useEffect(() => {
+    (async () => {
+      try {
+        const pedidos = await cargarPedidosVendedores();
+        const m = await loadKey(KEY_METAS, {});
+        const mapa = new Map();
+        for (const p of pedidos) if (p.vendedorId) mapa.set(p.vendedorId, p.vendedorNombre || "");
+        const perf = window.storage.vendedores ? await window.storage.vendedores() : [];
+        for (const v of perf) mapa.set(v.user_id, v.nombre || mapa.get(v.user_id) || "");
+        setMetas(Object.fromEntries([...mapa.keys()].map((u) => [u, m[u] != null ? String(m[u]) : ""])));
+        setFilas([...mapa.entries()].map(([uid, nombre]) => {
+          const rep = armarReporteVendedor({ uid, nombre, ventas, pedidos, meta: m[uid] });
+          return { uid, nombre, mes: ventasDelMes(rep.dias, ym), hoy: (rep.dias[todayISO()] || { t: 0 }).t };
+        }));
+      } catch (e) { setFilas([]); }
+    })();
+  }, []);
+  async function guardar(uid) {
+    setGuardando(uid);
+    const todas = await loadKey(KEY_METAS, {});
+    todas[uid] = Number(String(metas[uid]).replace(/[^0-9.]/g, "")) || 0;
+    const ok = await saveKey(KEY_METAS, todas);
+    if (ok) { await publicarReportesVendedores(ventas, true); notify("Meta guardada. El vendedor la verá en su reporte"); }
+    else notify("No se pudo guardar la meta", "error");
+    setGuardando("");
+  }
+  return (
+    <div>
+      {!filas && <p className="srtf-hint">Cargando vendedores…</p>}
+      {filas && filas.length === 0 && <p className="srtf-hint">Aún no hay vendedores registrados. Cuando crees uno en Supabase (tabla perfiles) aparecerá aquí.</p>}
+      {filas && filas.map((f) => {
+        const meta = Number(String(metas[f.uid] || "").replace(/[^0-9.]/g, "")) || 0;
+        const pct = meta ? Math.round((f.mes / meta) * 100) : null;
+        return (
+          <div key={f.uid} className="srtf-item" style={{ gridTemplateColumns: "1fr auto" }}>
+            <div>
+              <div className="srtf-item-nom">{f.nombre || "Vendedor"}</div>
+              <div className="srtf-item-sub">Vendido este mes (antes de IVA): <strong>{formatCOP(f.mes)}</strong> · hoy {formatCOP(f.hoy)}</div>
+              <div className="srtf-progreso" style={{ maxWidth: 360 }}><div style={{ width: Math.min(100, pct || 0) + "%", background: pct >= 100 ? "#1B9E4B" : "#2563EB" }} /></div>
+              <div className="srtf-item-sub" style={{ marginTop: 4 }}>{pct == null ? "Sin meta definida" : `${pct}% de la meta`}</div>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <label className="srtf-label">Meta mensual ($, antes de IVA)</label>
+              <input className="srtf-input" style={{ width: 160, marginBottom: 6 }} inputMode="numeric" placeholder="Ej.: 20000000" value={metas[f.uid] || ""} onChange={(e) => setMetas({ ...metas, [f.uid]: e.target.value })} />
+              <div><button className="srtf-btn-primary" disabled={guardando === f.uid} onClick={() => guardar(f.uid)}>{guardando === f.uid ? "Guardando…" : "Guardar meta"}</button></div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function PedidosVendedores({ productos, clientes, persistClientes, ventas, setPedidoFacturar, irA, notify }) {
   const [lista, setLista] = useState(null);
   const [error, setError] = useState("");
   const [filtro, setFiltro] = useState("pendiente");
@@ -2258,7 +2377,17 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
 
   async function cargar() {
     setCargando(true); setError("");
-    try { setLista(await cargarPedidosVendedores()); }
+    try {
+      let l = await cargarPedidosVendedores();
+      // Un pedido figura como facturado pero su factura ya no existe (se eliminó): vuelve a pendientes.
+      const huerfanos = l.filter((p) => p.estado === "facturado" && !(ventas || []).some((v) => v.pedidoId === p.id));
+      if (huerfanos.length) {
+        for (const p of huerfanos) await devolverPedidoAPendiente(p.id);
+        l = await cargarPedidosVendedores();
+        notify(`${huerfanos.length} pedido(s) cuya factura se eliminó volvieron a Pendientes`);
+      }
+      setLista(l);
+    }
     catch (e) { setError(String((e && e.message) || e)); }
     setCargando(false);
   }
@@ -2273,6 +2402,7 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
     facturado: (p) => p.estado === "facturado",
     rechazado: (p) => p.estado === "rechazado",
     todos: () => true,
+    metas: () => false,
   };
   const visibles = (lista || []).filter(grupos[filtro]);
 
@@ -2327,7 +2457,7 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
     cargar();
   }
 
-  const pestanas = [["pendiente", "Pendientes", cuenta(grupos.pendiente)], ["preparado", "Preparados", cuenta(grupos.preparado)], ["facturado", "Facturados", null], ["rechazado", "Rechazados", null], ["todos", "Todos", null]];
+  const pestanas = [["pendiente", "Pendientes", cuenta(grupos.pendiente)], ["preparado", "Preparados", cuenta(grupos.preparado)], ["facturado", "Facturados", null], ["rechazado", "Rechazados", null], ["todos", "Todos", null], ["metas", "Metas y desempeño", null]];
 
   return (
     <div>
@@ -2339,9 +2469,10 @@ function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFact
             <button key={k} className={filtro === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltro(k)}>{l}{n ? ` (${n})` : ""}</button>
           ))}
         </div>
+        {filtro === "metas" && <MetasVendedores ventas={ventas || []} notify={notify} />}
         {error && <p className="srtf-hint" style={{ color: "#B3261E" }}>{error}. Si es la primera vez, ejecuta el archivo 02_vendedores.sql en Supabase.</p>}
-        {lista && visibles.length === 0 && <p className="srtf-hint">No hay pedidos en esta lista.</p>}
-        {visibles.map((p) => {
+        {filtro !== "metas" && lista && visibles.length === 0 && <p className="srtf-hint">No hay pedidos en esta lista.</p>}
+        {filtro !== "metas" && visibles.map((p) => {
           const lineas = p.estado === "despachado" || p.estado === "facturado" ? lineasPreparadas(p) : null;
           const totalPrep = lineas ? lineas.reduce((s, l) => s + Math.round(l.separado * l.precio), 0) : null;
           return (
