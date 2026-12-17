@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App.jsx";
-import { supabase, configurado, instalarAlmacen, hayDatos, restaurarRespaldo, copiaDelServidor, restaurarDesdeArchivo } from "./storage.js";
+import VendedorApp from "./vendedor.jsx";
+import { supabase, configurado, instalarAlmacen, hayDatos, obtenerPerfil, restaurarRespaldo, copiaDelServidor, restaurarDesdeArchivo } from "./storage.js";
 
 const caja = { maxWidth: 380, margin: "10vh auto", background: "#fff", border: "1px solid #D8DEE2", borderRadius: 10, padding: 28, boxShadow: "0 2px 14px rgba(0,0,0,.06)" };
 const inp = { width: "100%", boxSizing: "border-box", padding: "10px 12px", border: "1px solid #D8DEE2", borderRadius: 6, fontSize: 15, marginBottom: 12 };
@@ -99,7 +100,8 @@ function Restaurar({ cerrar }) {
 
 function Raiz() {
   const [sesion, setSesion] = useState(undefined);
-  const [fase, setFase] = useState("sesion"); // sesion | verificando | primera | app
+  const [fase, setFase] = useState("sesion"); // sesion | verificando | primera | app | vendedor
+  const [perfil, setPerfil] = useState({ rol: "admin", nombre: "" });
   const [restaurando, setRestaurando] = useState(false);
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => setSesion(data.session));
@@ -109,11 +111,16 @@ function Raiz() {
   useEffect(() => {
     if (!sesion) { setFase("sesion"); return; }
     instalarAlmacen(); setFase("verificando");
-    hayDatos().then((h) => setFase(h ? "app" : "primera")).catch(() => setFase("app"));
+    obtenerPerfil().then((p) => {
+      setPerfil(p);
+      if (p.rol === "vendedor") { setFase("vendedor"); return; }
+      hayDatos().then((h) => setFase(h ? "app" : "primera")).catch(() => setFase("app"));
+    });
   }, [sesion && sesion.user && sesion.user.id]);
   if (sesion === undefined) return <div style={{ padding: 40 }}>Cargando…</div>;
   if (!sesion) return <Login />;
   if (fase === "verificando") return <div style={{ padding: 40 }}>Conectando con la base de datos…</div>;
+  if (fase === "vendedor") return <VendedorApp usuarioId={sesion.user.id} nombre={perfil.nombre} correo={sesion.user.email} cerrarSesion={() => supabase.auth.signOut()} />;
   if (fase === "primera") return <Primera listo={() => setFase("app")} />;
   return (
     <>
