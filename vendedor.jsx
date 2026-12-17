@@ -5,6 +5,7 @@ import React, { useEffect, useMemo, useRef, useState, useDeferredValue } from "r
 
 const KEY_CATALOGO = "srtf-catalogo";
 const KEY_ESTADO = "srtf-pedidos-estado";
+const keyReporte = (uid) => "srtf-reporte-" + uid;
 const uid = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID() : "id-" + Date.now() + "-" + Math.random().toString(36).slice(2, 9));
 const moneda = (v) => "$" + (Number(v) || 0).toLocaleString("es-CO", { maximumFractionDigits: 2 });
 const norm = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
@@ -74,6 +75,102 @@ function SelectorProducto({ indice, enPedido, onElegir, onCerrar }) {
   );
 }
 
+
+const hoyLocal = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+const MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+function MiReporte({ rep, mis, estados }) {
+  const [abierto, setAbierto] = useState(null);
+  if (!rep) return <div className="v-card">Todavía no hay datos de ventas. Se publican cuando el administrador abre Salue; toca ↻ en unos minutos.</div>;
+  const hoy = hoyLocal();
+  const ym = hoy.slice(0, 7);
+  const [Y, M, D] = hoy.split("-").map(Number);
+  const diasMes = new Date(Y, M, 0).getDate();
+  const dias = rep.dias || {};
+  const sumaMes = (pref) => Object.entries(dias).reduce((s, [f, d]) => (f.startsWith(pref) ? s + d.t : s), 0);
+  const vendidoMes = sumaMes(ym);
+  const hoyT = (dias[hoy] || { t: 0 }).t, hoyN = (dias[hoy] || { n: 0 }).n;
+  const meta = Number(rep.meta) || 0;
+  const pct = meta ? Math.round((vendidoMes / meta) * 100) : null;
+  const faltan = Math.max(0, meta - vendidoMes);
+  const diasRest = Math.max(0, diasMes - D);
+  const proyeccion = D ? Math.round((vendidoMes / D) * diasMes) : 0;
+  const porDia = Array.from({ length: diasMes }, (_, i) => { const f = ym + "-" + String(i + 1).padStart(2, "0"); return { d: i + 1, t: (dias[f] || { t: 0 }).t }; });
+  const maxDia = Math.max(1, ...porDia.map((x) => x.t));
+  const meses = Array.from({ length: 6 }, (_, k) => { const dt = new Date(Y, M - 1 - (5 - k), 1); const p = dt.getFullYear() + "-" + String(dt.getMonth() + 1).padStart(2, "0"); return { p, nom: MESES[dt.getMonth()] + " " + String(dt.getFullYear()).slice(2), t: sumaMes(p) }; });
+  const maxMes = Math.max(1, ...meses.map((x) => x.t));
+  const enProceso = mis.filter((p) => { const e = (estados[p.id] && estados[p.id].estado) || "pendiente"; return e !== "facturado" && e !== "rechazado"; })
+    .reduce((s, p) => s + (p.items || []).reduce((a, i) => a + Math.round(i.cantidad * i.precio), 0), 0);
+  const colorMeta = pct == null ? "#2563EB" : pct >= 100 ? "#1B9E4B" : pct >= 70 ? "#2563EB" : pct >= 40 ? "#E8A200" : "#D93025";
+  return (
+    <>
+      <div className="v-card">
+        <h3>Meta de {MESES[M - 1]} {Y}</h3>
+        {meta > 0 ? (
+          <>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+              <div style={{ fontSize: 26, fontWeight: 800, color: colorMeta }}>{pct}%</div>
+              <div className="v-sub">{moneda(vendidoMes)} de {moneda(meta)}</div>
+            </div>
+            <div className="v-barra"><div style={{ width: Math.min(100, pct) + "%", background: colorMeta }} /></div>
+            <div className="v-kpis">
+              <div><span>Te faltan</span><strong>{moneda(faltan)}</strong></div>
+              <div><span>Días restantes</span><strong>{diasRest}</strong></div>
+              <div><span>Necesitas por día</span><strong>{diasRest && faltan ? moneda(Math.ceil(faltan / diasRest)) : "—"}</strong></div>
+              <div><span>Al ritmo actual cerrarías en</span><strong style={{ color: proyeccion >= meta ? "#1B9E4B" : "#B26B00" }}>{moneda(proyeccion)}</strong></div>
+            </div>
+          </>
+        ) : (
+          <div className="v-sub">El administrador aún no ha definido tu meta mensual. Este mes llevas <strong>{moneda(vendidoMes)}</strong>.</div>
+        )}
+      </div>
+
+      <div className="v-card">
+        <h3>Hoy</h3>
+        <div className="v-kpis">
+          <div><span>Ventas de hoy</span><strong>{moneda(hoyT)}</strong></div>
+          <div><span>Facturas hoy</span><strong>{hoyN}</strong></div>
+          <div><span>Este mes</span><strong>{moneda(vendidoMes)}</strong></div>
+          <div><span>Pedidos en proceso</span><strong>{moneda(enProceso)}</strong></div>
+        </div>
+        <div className="v-sub" style={{ marginTop: 6 }}>Las ventas cuentan cuando el pedido ya fue facturado (antes de IVA). “En proceso” son pedidos tuyos aún sin facturar.</div>
+      </div>
+
+      <div className="v-card">
+        <h3>Ventas diarias del mes</h3>
+        <div className="v-dias">{porDia.map((x) => <div key={x.d} className="v-dia" title={x.d + ": " + moneda(x.t)}><div style={{ height: Math.max(2, (x.t / maxDia) * 100) + "%", background: x.d === D ? "#2563EB" : "#9DB8EA" }} /></div>)}</div>
+        <div className="v-sub" style={{ display: "flex", justifyContent: "space-between" }}><span>1</span><span>{Math.round(diasMes / 2)}</span><span>{diasMes}</span></div>
+      </div>
+
+      <div className="v-card">
+        <h3>Ventas mensuales</h3>
+        {meses.map((m) => (
+          <div key={m.p} className="v-mes"><span>{m.nom}</span><div className="v-barra" style={{ margin: 0 }}><div style={{ width: (m.t / maxMes) * 100 + "%", background: m.p === ym ? "#2563EB" : "#9DB8EA" }} /></div><strong>{moneda(m.t)}</strong></div>
+        ))}
+      </div>
+
+      <div className="v-card">
+        <h3>Mis clientes: qué compra cada uno</h3>
+        {(rep.clientes || []).length === 0 && <div className="v-sub">Aún no hay facturas de tus pedidos.</div>}
+        {(rep.clientes || []).map((c, i) => (
+          <div key={i} className="v-ped" onClick={() => setAbierto(abierto === i ? null : i)}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+              <div><strong>{c.nombre}</strong><div className="v-sub">{c.n} factura(s) · última compra {c.ultima}</div></div>
+              <div className="v-itot">{moneda(c.total)}</div>
+            </div>
+            {abierto === i && (
+              <div className="v-det">
+                <div className="v-sub" style={{ marginBottom: 4 }}>Productos que más compra (últimos 12 meses):</div>
+                {c.productos.map((p, k) => <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><span>{k + 1}. {p.nombre} <span className="v-sub">× {p.cant}</span></span><strong>{moneda(p.monto)}</strong></div>)}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
 export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion }) {
   const KEY_MIS = "srtf-pedidos-" + usuarioId;
   const [vista, setVista] = useState("nuevo");
@@ -90,11 +187,13 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
   const [enviando, setEnviando] = useState(false);
   const [aviso, setAviso] = useState("");
   const [abierto, setAbierto] = useState(null);
+  const [rep, setRep] = useState(null);
 
   async function cargar() {
     setError("");
     try {
-      const [c, m, e] = await Promise.all([leerJson(KEY_CATALOGO, null), leerJson(KEY_MIS, []), leerJson(KEY_ESTADO, {})]);
+      const [c, m, e, r] = await Promise.all([leerJson(KEY_CATALOGO, null), leerJson(KEY_MIS, []), leerJson(KEY_ESTADO, {}), leerJson(keyReporte(usuarioId), null)]);
+      setRep(r);
       setCat(c || { productos: [], clientes: [], vacio: true }); setMis(Array.isArray(m) ? m : []); setEstados(e || {});
     } catch (e) { setError(String((e && e.message) || e)); }
   }
@@ -159,6 +258,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
       <nav className="v-tabs">
         <button className={vista === "nuevo" ? "on" : ""} onClick={() => setVista("nuevo")}>Nuevo pedido</button>
         <button className={vista === "mis" ? "on" : ""} onClick={() => setVista("mis")}>Mis pedidos ({mis.length})</button>
+        <button className={vista === "rep" ? "on" : ""} onClick={() => setVista("rep")}>Mi reporte</button>
       </nav>
       <main className="v-main">
         {error && <div className="v-err">No se pudo cargar: {error}</div>}
@@ -213,6 +313,8 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
           </>
         )}
 
+        {cat && vista === "rep" && <MiReporte rep={rep} mis={mis} estados={estados} />}
+
         {vista === "mis" && (
           <div className="v-card">
             <h3>Mis pedidos</h3>
@@ -242,7 +344,7 @@ const CSS = `
 .v-head{background:#0B1F3A;color:#fff;display:flex;justify-content:space-between;align-items:center;padding:12px 14px;position:sticky;top:0;z-index:5}
 .v-hbtn{background:#1E3A66;color:#fff;border:none;border-radius:6px;padding:7px 12px;font-size:14px;cursor:pointer}
 .v-tabs{display:flex;background:#fff;border-bottom:1px solid #D8DEE2}
-.v-tabs button{flex:1;padding:13px 6px;background:none;border:none;border-bottom:3px solid transparent;font-size:15px;font-weight:600;color:#5F717C;cursor:pointer}
+.v-tabs button{flex:1;padding:13px 4px;background:none;border:none;border-bottom:3px solid transparent;font-size:15px;font-weight:600;color:#5F717C;cursor:pointer}
 .v-tabs button.on{color:#2563EB;border-bottom-color:#2563EB}
 .v-main{max-width:640px;margin:0 auto;padding:12px}
 .v-card{background:#fff;border:1px solid #E1E6EA;border-radius:12px;padding:14px;margin-bottom:12px}
@@ -279,5 +381,16 @@ const CSS = `
 .v-cod{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#2563EB;font-weight:600}
 .v-meta{font-size:12px;color:#5F717C;white-space:nowrap}
 .v-acc{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px}
+@media (max-width:600px){.v-tabs button{font-size:13.5px}}
+.v-barra{height:10px;background:#E3E8EB;border-radius:6px;overflow:hidden;margin:8px 0}
+.v-barra>div{height:100%;border-radius:6px;transition:width .3s}
+.v-kpis{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.v-kpis>div{background:#F5F7FA;border-radius:10px;padding:10px}
+.v-kpis span{display:block;font-size:12px;color:#7A8894;margin-bottom:2px}
+.v-kpis strong{font-size:16px}
+.v-dias{display:flex;align-items:flex-end;gap:2px;height:110px;margin:6px 0 4px}
+.v-dia{flex:1;height:100%;display:flex;align-items:flex-end}
+.v-dia>div{width:100%;border-radius:2px 2px 0 0}
+.v-mes{display:grid;grid-template-columns:56px 1fr auto;gap:8px;align-items:center;padding:5px 0;font-size:14px}
 @media (max-width:600px){.v-fila{grid-template-columns:1fr auto}.v-cod{grid-column:1/3}}
 `;
