@@ -17,7 +17,7 @@ const vistos = new Map(); // key -> { version, value } lo último que este naveg
 
 async function leer(key) {
   const { data, error } = await supabase.from("kv").select("value,version").eq("key", key).maybeSingle();
-  if (error) throw error;
+  if (error) throw new Error((error.code ? error.code + ": " : "") + (error.message || "error de lectura"));
   return data;
 }
 
@@ -62,13 +62,30 @@ export function instalarAlmacen() {
       throw new Error("No se pudo guardar tras varios intentos");
     },
     async delete() { return null; },
-    async list() { return { keys: [] }; },
+    // Lista las llaves que empiezan con un prefijo (la usa el administrador para leer los pedidos de los vendedores).
+    async list(prefix) {
+      if (!prefix) return { keys: [] };
+      const { data, error } = await supabase.from("kv").select("key").like("key", prefix.replace(/[%_]/g, "") + "%");
+      if (error) throw error;
+      return { keys: (data || []).map((r) => r.key) };
+    },
   };
 }
 
+// Rol de la sesión actual: "vendedor" si el administrador lo registró en la tabla perfiles; en cualquier otro caso "admin".
+export async function obtenerPerfil() {
+  try {
+    const { data, error } = await supabase.from("perfiles").select("rol,nombre").maybeSingle();
+    if (error || !data) return { rol: "admin", nombre: "" };
+    return { rol: data.rol === "vendedor" ? "vendedor" : "admin", nombre: data.nombre || "" };
+  } catch (e) { return { rol: "admin", nombre: "" }; }
+}
+
 export async function hayDatos() {
-  const row = await leer("srtf-productos");
-  return !!row;
+  // Hay datos si existe CUALQUIER registro guardado (productos, clientes, configuración, etc.), no solo productos.
+  const { data, error } = await supabase.from("kv").select("key").limit(1);
+  if (error) throw new Error((error.code ? error.code + ": " : "") + (error.message || "error de lectura"));
+  return !!(data && data.length);
 }
 
 // Carga un respaldo exportado desde la versión anterior (campo "claves") y lo escribe en el servidor.
