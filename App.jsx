@@ -269,6 +269,30 @@ async function testStorage() {
   }
 }
 
+// ---- Pedidos de vendedores ----
+// Cada vendedor escribe SOLO en su llave "srtf-pedidos-<id del usuario>". El administrador las lee todas.
+// El estado (facturado / rechazado) lo guarda el administrador en "srtf-pedidos-estado" y el vendedor solo lo lee.
+const KEY_PEDIDOS_ESTADO = "srtf-pedidos-estado";
+const KEY_CATALOGO = "srtf-catalogo";
+async function cargarPedidosVendedores() {
+  let keys = [];
+  try { const r = await window.storage.list("srtf-pedidos-"); keys = (r && r.keys) || []; } catch (e) { throw new Error("No se pudieron listar los pedidos"); }
+  const todos = [];
+  for (const k of keys) {
+    if (k === KEY_PEDIDOS_ESTADO) continue;
+    const arr = await loadKey(k, []);
+    if (Array.isArray(arr)) for (const p of arr) if (p && p.id) todos.push(p);
+  }
+  const estados = await loadKey(KEY_PEDIDOS_ESTADO, {});
+  return todos.map((p) => ({ ...p, estado: (estados[p.id] && estados[p.id].estado) || "pendiente", facturaNumero: estados[p.id] ? estados[p.id].numero : null }))
+    .sort((a, b) => ((a.fecha || "") + (a.hora || "") < (b.fecha || "") + (b.hora || "") ? 1 : -1));
+}
+async function marcarPedido(id, dato) {
+  const estados = await loadKey(KEY_PEDIDOS_ESTADO, {});
+  estados[id] = { ...dato, actualizado: new Date().toISOString() };
+  return saveKey(KEY_PEDIDOS_ESTADO, estados);
+}
+
 const TABS = [
   { id: "analitica", label: "Centro de analítica", icon: "◈", grupo: "Analítica" },
   { id: "reportes", label: "Reportes", icon: "📊", grupo: "Analítica" },
@@ -277,6 +301,7 @@ const TABS = [
   { id: "finanzas", label: "Finanzas", icon: "🧮", grupo: "Analítica" },
   { id: "dashboard", label: "Panel del día", icon: "▦", grupo: "Operación" },
   { id: "facturas", label: "Facturas de venta", icon: "🗂", grupo: "Operación" },
+  { id: "pedidosvend", label: "Pedidos de vendedores", icon: "📥", grupo: "Operación" },
   { id: "devoluciones", label: "Devoluciones", icon: "↩", grupo: "Operación" },
   { id: "inventario", label: "Inventario", icon: "▤", grupo: "Operación" },
   { id: "compras", label: "Compras", icon: "▣", grupo: "Operación" },
@@ -327,6 +352,7 @@ export default function App() {
   const [operativaConfig, setOperativaConfig] = useState(OPERATIVA_DEFAULT);
   const [importaciones, setImportaciones] = useState([]);
   const [cajas, setCajas] = useState([]);
+  const [pedidoFacturar, setPedidoFacturar] = useState(null);
   const [usuarioActual, setUsuarioActual] = useState(null); // sesión: no se persiste, se reinicia al recargar
   const [errorLogin, setErrorLogin] = useState("");
 
@@ -417,6 +443,26 @@ export default function App() {
       setLoading(false);
     })();
   }, [refreshAll]);
+
+  // Copia "segura" del inventario y los clientes (sin costos ni saldos) para los vendedores.
+  // Se actualiza sola unos segundos después de cada cambio; los vendedores solo pueden leer esta copia.
+  const catalogoPublicado = useRef("");
+  useEffect(() => {
+    if (loading) return;
+    const t = setTimeout(() => {
+      try {
+        const cat = {
+          generado: new Date().toISOString(),
+          productos: productos.map((p) => ({ id: p.id, codigo: p.codigo || "", nombre: p.nombre, unidad: p.unidad || "", categoria: p.categoria || "", stock: p.stock, precio: p.precio })),
+          clientes: clientes.filter((c) => c.id !== "cli-generico").map((c) => ({ id: c.id, nombre: c.nombre, nit: c.nit || "", telefono: c.telefono || "", direccion: c.direccion || "" })),
+        };
+        const firma = JSON.stringify({ p: cat.productos, c: cat.clientes });
+        if (firma === catalogoPublicado.current) return;
+        window.storage.set(KEY_CATALOGO, JSON.stringify(cat), SHARED, true).then(() => { catalogoPublicado.current = firma; }).catch(() => {});
+      } catch (e) {}
+    }, 4000);
+    return () => clearTimeout(t);
+  }, [loading, productos, clientes]);
 
   useEffect(() => {
     const efectivo = usuarioActual || (usuarios.length <= 1 ? usuarios[0] : null);
@@ -595,6 +641,7 @@ export default function App() {
 
   const ctx = {
     vendedorActual,
+    pedidoFacturar, setPedidoFacturar,
     productos, persistProductos,
     clientes, persistClientes,
     proveedores, persistProveedores,
@@ -785,6 +832,7 @@ export default function App() {
         {tab === "analitica" && <CentroAnalitica {...ctx} ventas={ventasNetas} />}
         {tab === "dashboard" && <Dashboard {...ctx} ventas={ventasNetas} />}
         {tab === "facturas" && <FacturasVenta {...ctx} />}
+        {tab === "pedidosvend" && <PedidosVendedores {...ctx} />}
         {tab === "devoluciones" && <Devoluciones {...ctx} />}
         {tab === "inventario" && <Inventario {...ctx} />}
         {tab === "compras" && <Compras {...ctx} />}
@@ -1778,8 +1826,8 @@ function Caja({ productos, persistProductos, clientes, ventas, persistVentas, co
 }
 
 /* =========================== FACTURAS DE VENTA =========================== */
-function FacturasVenta({ ventas, persistVentas, productos, persistProductos, clientes, persistClientes, cotizaciones, persistCotizaciones, empresa, plantilla, usuarios, vendedorActual, config, siguienteNumero, notify }) {
-  const [creando, setCreando] = useState(false);
+function FacturasVenta({ ventas, persistVentas, productos, persistProductos, clientes, persistClientes, cotizaciones, persistCotizaciones, empresa, plantilla, usuarios, vendedorActual, config, siguienteNumero, notify, pedidoFacturar, setPedidoFacturar }) {
+  const [creando, setCreando] = useState(!!pedidoFacturar);
   const [editandoFactura, setEditandoFactura] = useState(null);
   const [verCarta, setVerCarta] = useState(null);
   const [search, setSearch] = useState("");
@@ -1843,6 +1891,10 @@ function FacturasVenta({ ventas, persistVentas, productos, persistProductos, cli
       return q ? { ...p, stock: p.stock - q } : p;
     }));
     notify(`Factura ${numero} emitida por ${formatCOP(nueva.total)}`);
+    if (pedidoFacturar) {
+      marcarPedido(pedidoFacturar.id, { estado: "facturado", numero, fecha: nueva.fecha });
+      setPedidoFacturar(null);
+    }
     setCreando(false);
     setVerCarta(nueva);
   }
@@ -1854,7 +1906,7 @@ function FacturasVenta({ ventas, persistVentas, productos, persistProductos, cli
   }
 
   if (creando) {
-    return <NuevaFacturaVenta productos={productos} clientes={clientes} persistClientes={persistClientes} usuarios={usuarios || []} vendedorActual={vendedorActual} empresa={empresa} config={config || {}} onCancel={() => setCreando(false)} onSave={emitirFactura} notify={notify} />;
+    return <NuevaFacturaVenta productos={productos} clientes={clientes} persistClientes={persistClientes} usuarios={usuarios || []} vendedorActual={vendedorActual} empresa={empresa} config={config || {}} pedido={pedidoFacturar} onCancel={() => { setCreando(false); if (setPedidoFacturar) setPedidoFacturar(null); }} onSave={emitirFactura} notify={notify} />;
   }
   if (editandoFactura) {
     return <NuevaFacturaVenta venta={editandoFactura} productos={productos} clientes={clientes} persistClientes={persistClientes} usuarios={usuarios || []} vendedorActual={vendedorActual} empresa={empresa} config={config || {}} onCancel={() => setEditandoFactura(null)} onSave={guardarEdicionFactura} notify={notify} />;
@@ -2151,18 +2203,102 @@ function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault,
   );
 }
 
-function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuarios, vendedorActual, empresa, config, onCancel, onSave, notify }) {
+function PedidosVendedores({ productos, clientes, persistClientes, setPedidoFacturar, irA, notify }) {
+  const [lista, setLista] = useState(null);
+  const [error, setError] = useState("");
+  const [filtro, setFiltro] = useState("pendiente");
+  const [abierto, setAbierto] = useState(null);
+  const [cargando, setCargando] = useState(false);
+
+  async function cargar() {
+    setCargando(true); setError("");
+    try { setLista(await cargarPedidosVendedores()); }
+    catch (e) { setError(String((e && e.message) || e)); }
+    setCargando(false);
+  }
+  useEffect(() => { cargar(); }, []);
+
+  const total = (p) => (p.items || []).reduce((s, i) => s + Math.round(Number(i.cantidad) * Number(i.precio)), 0);
+  const visibles = (lista || []).filter((p) => filtro === "todos" || p.estado === filtro);
+  const pendientes = (lista || []).filter((p) => p.estado === "pendiente").length;
+
+  function facturar(p) {
+    let clienteId = p.clienteId || "";
+    if (!clienteId && p.clienteNuevo && p.clienteNuevo.nombre) {
+      const n = p.clienteNuevo;
+      const existente = n.nit ? clientes.find((c) => (c.nit || "").trim() === n.nit.trim()) : null;
+      if (existente) clienteId = existente.id;
+      else {
+        const c = { id: uid(), nombre: n.nombre.trim(), nit: (n.nit || "").trim(), telefono: (n.telefono || "").trim(), direccion: (n.direccion || "").trim(), correo: "" };
+        persistClientes([...clientes, c]);
+        clienteId = c.id;
+        notify(`Cliente nuevo "${c.nombre}" creado desde el pedido`);
+      }
+    }
+    setPedidoFacturar({ ...p, clienteId });
+    irA("facturas");
+  }
+  async function rechazar(p) {
+    if (!window.confirm(`¿Rechazar el pedido ${p.numero}? No se factura y el vendedor lo verá como rechazado.`)) return;
+    const ok = await marcarPedido(p.id, { estado: "rechazado", fecha: todayISO() });
+    notify(ok ? "Pedido rechazado" : "No se pudo guardar el estado", ok ? "ok" : "error");
+    cargar();
+  }
+
+  return (
+    <div>
+      <PageHeader title="Pedidos de vendedores" subtitle={lista ? `${pendientes} pendiente(s) por facturar` : "Cargando…"}
+        action={<button className="srtf-btn-secondary" onClick={cargar} disabled={cargando}>{cargando ? "Actualizando…" : "↻ Actualizar"}</button>} />
+      <div className="srtf-card">
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+          {[["pendiente", "Pendientes"], ["facturado", "Facturados"], ["rechazado", "Rechazados"], ["todos", "Todos"]].map(([k, l]) => (
+            <button key={k} className={filtro === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltro(k)}>{l}</button>
+          ))}
+        </div>
+        {error && <p className="srtf-hint" style={{ color: "#B3261E" }}>{error}. Si es la primera vez, ejecuta el archivo 02_vendedores.sql en Supabase.</p>}
+        {lista && visibles.length === 0 && <p className="srtf-hint">No hay pedidos en esta lista.</p>}
+        {visibles.map((p) => (
+          <div key={p.id} className="srtf-item" style={{ gridTemplateColumns: "1fr auto" }}>
+            <div className="srtf-item-main" onClick={() => setAbierto(abierto === p.id ? null : p.id)} style={{ cursor: "pointer" }}>
+              <div className="srtf-item-nom">{p.numero} · {p.clienteNombre || (p.clienteNuevo && p.clienteNuevo.nombre) || "Sin cliente"}{!p.clienteId && p.clienteNuevo ? " (cliente nuevo)" : ""}</div>
+              <div className="srtf-item-sub">{p.fecha} {p.hora} · {p.vendedorNombre || "Vendedor"} · {(p.items || []).length} producto(s) · <span style={{ color: p.estado === "pendiente" ? "#B26B00" : p.estado === "facturado" ? "#1B7F3B" : "#B3261E", fontWeight: 600 }}>{p.estado}{p.facturaNumero ? ` (${p.facturaNumero})` : ""}</span></div>
+              {abierto === p.id && (
+                <div style={{ marginTop: 8, fontSize: 13.5 }}>
+                  {(p.items || []).map((i, k) => <div key={k}>{i.cantidad} × {i.nombre} <span className="srtf-row-sub">({i.codigo}) · {formatCOP(i.precio)}</span></div>)}
+                  {p.notas && <div style={{ marginTop: 6 }}><strong>Notas:</strong> {p.notas}</div>}
+                  {p.clienteNuevo && !p.clienteId && <div className="srtf-row-sub" style={{ marginTop: 6 }}>Cliente nuevo: NIT {p.clienteNuevo.nit || "—"} · {p.clienteNuevo.telefono || "sin teléfono"} · {p.clienteNuevo.direccion || "sin dirección"}</div>}
+                </div>
+              )}
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <div className="srtf-item-tot">{formatCOP(total(p))}</div>
+              <div className="srtf-item-calc">antes de IVA</div>
+              {p.estado === "pendiente" && (
+                <div style={{ marginTop: 8, display: "flex", gap: 6, justifyContent: "flex-end" }}>
+                  <button className="srtf-btn-secondary" onClick={() => rechazar(p)}>Rechazar</button>
+                  <button className="srtf-btn-primary" onClick={() => facturar(p)}>Facturar</button>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes, usuarios, vendedorActual, empresa, config, onCancel, onSave, notify }) {
   const editando = !!venta;
   const ivaDefault = empresa && /no responsable/i.test(empresa.responsabilidadTributaria || "") ? 0 : 19;
-  const [clienteId, setClienteId] = useState(venta ? venta.clienteId : "");
+  const [clienteId, setClienteId] = useState(venta ? venta.clienteId : pedido && pedido.clienteId ? pedido.clienteId : "");
   const [busquedaCli, setBusquedaCli] = useState("");
   const [fecha, setFecha] = useState(venta ? venta.fecha : todayISO());
   const [formaPago, setFormaPago] = useState(venta ? (venta.metodoPago === "credito" ? "credito" : "contado") : "contado");
   const [medioPago, setMedioPago] = useState(venta && venta.metodoPago !== "credito" ? venta.metodoPago : "transferencia");
   const [plazo, setPlazo] = useState(venta && venta.plazoDias != null ? venta.plazoDias : 30);
-  const [referencia, setReferencia] = useState(venta ? venta.referencia || "" : "");
-  const [observaciones, setObservaciones] = useState(venta ? venta.observaciones || "" : "");
-  const [vendedorId, setVendedorId] = useState(venta ? venta.vendedorId || "" : vendedorActual ? vendedorActual.id : "");
+  const [referencia, setReferencia] = useState(venta ? venta.referencia || "" : pedido ? `Pedido ${pedido.numero}` : "");
+  const [observaciones, setObservaciones] = useState(venta ? venta.observaciones || "" : pedido ? pedido.notas || "" : "");
+  const [vendedorId, setVendedorId] = useState(venta ? venta.vendedorId || "" : pedido ? "" : vendedorActual ? vendedorActual.id : "");
   const [items, setItems] = useState(
     venta
       ? venta.items.map((i) => ({
@@ -2170,6 +2306,14 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
           cantidad: i.cantidad, precioLista: i.precioLista != null ? i.precioLista : i.precio,
           descuentoPct: i.descuentoPct || 0, ivaPct: i.ivaPct || 0, costo: i.costo || 0,
         }))
+      : pedido
+      ? (pedido.items || []).map((i) => {
+          const pr = productos.find((x) => x.id === i.productoId);
+          return {
+            lid: uid(), productoId: i.productoId, nombre: pr ? pr.nombre : i.nombre, codigo: (pr ? pr.codigo : i.codigo) || "", unidad: (pr ? pr.unidad : i.unidad) || "",
+            cantidad: i.cantidad, precioLista: pr ? Number(pr.precio) || 0 : Number(i.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: pr ? Number(pr.costo) || 0 : 0,
+          };
+        })
       : []
   );
   const [modal, setModal] = useState(null); // null | { inicial, k }
@@ -2270,7 +2414,8 @@ function NuevaFacturaVenta({ venta, productos, clientes, persistClientes, usuari
       referencia: referencia.trim(),
       observaciones: observaciones.trim(),
       vendedorId: vend ? vend.id : null,
-      vendedorNombre: vend ? vend.nombre : "",
+      vendedorNombre: vend ? vend.nombre : (pedido ? pedido.vendedorNombre || "" : (venta ? venta.vendedorNombre || "" : "")),
+      ...(pedido ? { pedidoId: pedido.id, pedidoNumero: pedido.numero } : {}),
       valorRecibido: null, cambio: null,
     };
     onSave(resultado);
