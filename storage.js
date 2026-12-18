@@ -81,7 +81,11 @@ export function instalarAlmacen() {
 // Rol de la sesión actual: "vendedor" si el administrador lo registró en la tabla perfiles; en cualquier otro caso "admin".
 export async function obtenerPerfil() {
   try {
-    const { data, error } = await supabase.from("perfiles").select("rol,nombre").maybeSingle();
+    const { data: u } = await supabase.auth.getUser();
+    const id = u && u.user ? u.user.id : null;
+    if (!id) return { rol: "admin", nombre: "" };
+    // Se filtra por el id de la sesión: el administrador puede leer TODOS los perfiles y sin filtro recibiría el de un vendedor.
+    const { data, error } = await supabase.from("perfiles").select("rol,nombre").eq("user_id", id).maybeSingle();
     if (error || !data) return { rol: "admin", nombre: "" };
     return { rol: data.rol === "vendedor" ? "vendedor" : "admin", nombre: data.nombre || "" };
   } catch (e) { return { rol: "admin", nombre: "" }; }
