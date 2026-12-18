@@ -551,16 +551,17 @@ export default function App() {
       try {
         const cat = {
           generado: new Date().toISOString(),
-          productos: productos.map((p) => ({ id: p.id, codigo: p.codigo || "", nombre: p.nombre, unidad: p.unidad || "", categoria: p.categoria || "", stock: p.stock, precio: p.precio })),
-          clientes: clientes.filter((c) => c.id !== "cli-generico").map((c) => ({ id: c.id, nombre: c.nombre, nit: c.nit || "", telefono: c.telefono || "", direccion: c.direccion || "" })),
+          productos: productos.map((p) => ({ id: p.id, codigo: p.codigo || "", nombre: p.nombre, unidad: p.unidad || "", categoria: p.categoria || "", stock: p.stock, precio: p.precio, ...(p.precios && Object.keys(p.precios).length ? { pl: p.precios } : {}) })),
+          listas: listasDePrecios(config).map((l) => ({ id: l.id, nombre: l.nombre })),
+          clientes: clientes.filter((c) => c.id !== "cli-generico" && clienteVigente(c)).map((c) => ({ id: c.id, nombre: c.nombre, nit: c.nit || "", telefono: c.telefono || "", direccion: c.direccion || "", formaPago: c.formaPago === "credito" ? "credito" : "contado", plazoDias: c.plazoDias || null, listaId: c.listaPreciosId || "" })),
         };
-        const firma = JSON.stringify({ p: cat.productos, c: cat.clientes });
+        const firma = JSON.stringify({ p: cat.productos, c: cat.clientes, l: cat.listas });
         if (firma === catalogoPublicado.current) return;
         window.storage.set(KEY_CATALOGO, JSON.stringify(cat), SHARED, true).then(() => { catalogoPublicado.current = firma; }).catch(() => {});
       } catch (e) {}
     }, 4000);
     return () => clearTimeout(t);
-  }, [loading, productos, clientes]);
+  }, [loading, productos, clientes, config]);
 
   // Reporte y meta de cada vendedor: se actualiza unos segundos después de cada cambio en las facturas.
   useEffect(() => {
@@ -2085,6 +2086,24 @@ function FacturasVenta({ ventas, persistVentas, productos, persistProductos, cli
 const IVA_TARIFAS = [0, 5, 19];
 const PLAZOS_CREDITO = [8, 15, 30, 45, 60, 90];
 
+// ---- Condiciones comerciales por cliente y listas de precios ----
+// Cliente: formaPago ("contado" | "credito"), plazoDias, listaPreciosId ("" = precio base), vigente (false = ya no compra).
+// Listas: config.listasPrecios = [{ id, nombre }] (máximo 2). El precio de cada lista vive en cada producto: producto.precios[idLista].
+const LISTAS_MAX = 2;
+const listasDePrecios = (config) => (config && Array.isArray(config.listasPrecios) ? config.listasPrecios : []);
+const clienteVigente = (c) => !c || c.vigente !== false;
+function precioParaCliente(prod, cliente) {
+  const lid = cliente && cliente.listaPreciosId;
+  if (lid && prod && prod.precios) { const v = Number(prod.precios[lid]); if (v > 0) return v; }
+  return Number(prod && prod.precio) || 0;
+}
+function condicionesCliente(c, config) {
+  if (!c) return "";
+  const pago = c.formaPago === "credito" ? `Crédito ${c.plazoDias || 30} días` : "Contado";
+  const l = listasDePrecios(config).find((x) => x.id === c.listaPreciosId);
+  return pago + " · " + (l ? l.nombre : "Precio base");
+}
+
 function addDaysISO(iso, d) {
   const dt = new Date(iso + "T12:00:00");
   dt.setDate(dt.getDate() + Number(d || 0));
@@ -2161,7 +2180,7 @@ function fmtMoneda(v) {
 
 // Ventana para agregar o editar un producto de la factura: 1) buscar (lista desplegable con todo el inventario que coincide,
 // flechas ↑ ↓ y Enter; carga 60 más al bajar) y 2) indicar cantidad, precio, descuento e IVA.
-function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault, onGuardar, onCerrar }) {
+function ItemFacturaModal({ indice, inicial, existentes, disponible, precioDe, ivaDefault, onGuardar, onCerrar }) {
   const [paso, setPaso] = useState(inicial ? "detalle" : "buscar");
   const [texto, setTexto] = useState("");
   const [activo, setActivo] = useState(0);
@@ -2195,7 +2214,7 @@ function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault,
   function elegir(p) {
     const ex = existentes.find((i) => i.productoId === p.id);
     if (ex) { setD({ ...ex }); setAviso("Este producto ya está en la factura: ajusta la cantidad."); }
-    else { setD({ lid: null, productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: Number(p.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: Number(p.costo) || 0 }); setAviso(""); }
+    else { setD({ lid: null, productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad: 1, precioLista: precioDe ? precioDe(p) : Number(p.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: Number(p.costo) || 0 }); setAviso(""); }
     setPaso("detalle");
   }
   function elegirLibre() {
@@ -2255,7 +2274,7 @@ function ItemFacturaModal({ indice, inicial, existentes, disponible, ivaDefault,
                     <span className="srtf-combo-cod">{p.codigo || "—"}</span>
                     <span className="srtf-combo-nom">{p.nombre}</span>
                     <span className="srtf-combo-meta">
-                      <span style={{ color: p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{p.stock <= 0 ? "Sin stock" : `Stock ${p.stock}`}</span> · {fmtMoneda(p.precio)}
+                      <span style={{ color: p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{p.stock <= 0 ? "Sin stock" : `Stock ${p.stock}`}</span> · {fmtMoneda(precioDe ? precioDe(p) : p.precio)}
                     </span>
                   </div>
                 );
@@ -2707,9 +2726,10 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
   const [clienteId, setClienteId] = useState(venta ? venta.clienteId : pedido && pedido.clienteId ? pedido.clienteId : "");
   const [busquedaCli, setBusquedaCli] = useState("");
   const [fecha, setFecha] = useState(venta ? venta.fecha : todayISO());
-  const [formaPago, setFormaPago] = useState(venta ? (venta.metodoPago === "credito" ? "credito" : "contado") : "contado");
+  const cli0 = !venta && pedido && pedido.clienteId ? clientes.find((c) => c.id === pedido.clienteId) : null;
+  const [formaPago, setFormaPago] = useState(venta ? (venta.metodoPago === "credito" ? "credito" : "contado") : cli0 && cli0.formaPago === "credito" ? "credito" : "contado");
   const [medioPago, setMedioPago] = useState(venta && venta.metodoPago !== "credito" ? venta.metodoPago : "transferencia");
-  const [plazo, setPlazo] = useState(venta && venta.plazoDias != null ? venta.plazoDias : 30);
+  const [plazo, setPlazo] = useState(venta && venta.plazoDias != null ? venta.plazoDias : cli0 && cli0.plazoDias ? cli0.plazoDias : 30);
   const [referencia, setReferencia] = useState(venta ? venta.referencia || "" : pedido ? `Pedido ${pedido.numero}` : "");
   const [observaciones, setObservaciones] = useState(venta ? venta.observaciones || "" : pedido ? pedido.notas || "" : "");
   const [vendedorId, setVendedorId] = useState(venta ? venta.vendedorId || "" : pedido ? "" : vendedorActual ? vendedorActual.id : "");
@@ -2725,7 +2745,7 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
           const pr = productos.find((x) => x.id === i.productoId);
           return {
             lid: uid(), productoId: i.productoId, nombre: pr ? pr.nombre : i.nombre, codigo: (pr ? pr.codigo : i.codigo) || "", unidad: (pr ? pr.unidad : i.unidad) || "",
-            cantidad: i.cantidad, precioLista: pr ? Number(pr.precio) || 0 : Number(i.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: pr ? Number(pr.costo) || 0 : 0,
+            cantidad: i.cantidad, precioLista: pr ? precioParaCliente(pr, cli0) : Number(i.precio) || 0, descuentoPct: 0, ivaPct: ivaDefault, costo: pr ? Number(pr.costo) || 0 : 0,
           };
         })
       : []
@@ -2735,10 +2755,22 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
   const [nuevoCli, setNuevoCli] = useState(null);
 
   const cliente = clientes.find((c) => c.id === clienteId);
+  // Al elegir un cliente se cargan sus condiciones (contado o crédito, plazo) y sus precios (lista asignada).
+  function elegirCliente(c) {
+    setClienteId(c.id); setBusquedaCli("");
+    if (c.id === "cli-generico") return;
+    setFormaPago(c.formaPago === "credito" ? "credito" : "contado");
+    if (c.formaPago === "credito") setPlazo(c.plazoDias || 30);
+    setItems((its) => its.map((i) => {
+      if (String(i.productoId).startsWith("libre-")) return i;
+      const p = productos.find((x) => x.id === i.productoId);
+      return p ? { ...i, precioLista: precioParaCliente(p, c) } : i;
+    }));
+  }
   const matchesCli = useMemo(() => {
     const s = busquedaCli.trim().toLowerCase();
     if (!s) return [];
-    return clientes.filter((c) => c.id !== "cli-generico" && ((c.nombre || "").toLowerCase().includes(s) || (c.nit || "").toLowerCase().includes(s))).slice(0, 6);
+    return clientes.filter((c) => c.id !== "cli-generico" && clienteVigente(c) && ((c.nombre || "").toLowerCase().includes(s) || (c.nit || "").toLowerCase().includes(s))).slice(0, 6);
   }, [busquedaCli, clientes]);
 
   const indice = useMemo(
@@ -2772,7 +2804,7 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
     if (!nuevoCli.nombre.trim()) { notify("Indica el nombre o razón social del cliente", "error"); return; }
     const c = { id: uid(), nombre: nuevoCli.nombre.trim(), nit: nuevoCli.nit.trim(), telefono: nuevoCli.telefono.trim(), direccion: nuevoCli.direccion.trim(), correo: nuevoCli.correo.trim() };
     persistClientes([...clientes, c]);
-    setClienteId(c.id); setNuevoCli(null); setBusquedaCli("");
+    setNuevoCli(null); elegirCliente(c);
     notify("Cliente creado y seleccionado");
   }
 
@@ -2858,16 +2890,16 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
                 {matchesCli.length > 0 && (
                   <div className="srtf-suggest">
                     {matchesCli.map((c) => (
-                      <button key={c.id} className="srtf-suggest-item" onClick={() => { setClienteId(c.id); setBusquedaCli(""); }}>
+                      <button key={c.id} className="srtf-suggest-item" onClick={() => elegirCliente(c)}>
                         <div className="srtf-row-title">{c.nombre}</div>
-                        <div className="srtf-row-sub">NIT {c.nit || "—"}</div>
+                        <div className="srtf-row-sub">NIT {c.nit || "—"} · {condicionesCliente(c, config)}</div>
                       </button>
                     ))}
                   </div>
                 )}
                 <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
                   <button className="srtf-linklike" onClick={() => setNuevoCli({ nombre: "", nit: "", telefono: "", direccion: "", correo: "" })}>+ Crear cliente nuevo</button>
-                  <button className="srtf-linklike" onClick={() => setClienteId("cli-generico")}>Usar Cliente Mostrador</button>
+                  <button className="srtf-linklike" onClick={() => elegirCliente({ id: "cli-generico" })}>Usar Cliente Mostrador</button>
                 </div>
               </>
             )}
@@ -2969,7 +3001,7 @@ function NuevaFacturaVenta({ venta, pedido, productos, clientes, persistClientes
       </div>
 
       {modal && (
-        <ItemFacturaModal key={modal.k} indice={indice} inicial={modal.inicial} existentes={items} disponible={disponible} ivaDefault={ivaDefault} onGuardar={guardarItem} onCerrar={() => setModal(null)} />
+        <ItemFacturaModal key={modal.k} indice={indice} inicial={modal.inicial} existentes={items} disponible={disponible} precioDe={(p) => precioParaCliente(p, cliente)} ivaDefault={ivaDefault} onGuardar={guardarItem} onCerrar={() => setModal(null)} />
       )}
 
       <div className="srtf-twocol">
@@ -3817,7 +3849,7 @@ function CajaTurno({ cajas, persistCajas, ventas, recibos, egresos, devoluciones
 }
 
 /* =========================== INVENTARIO =========================== */
-function Inventario({ productos, persistProductos, config, persistConfig, categorias, persistCategorias, ventas, compras, devoluciones, notify }) {
+function Inventario({ productos, persistProductos, config, persistConfig, categorias, persistCategorias, clientes, persistClientes, ventas, compras, devoluciones, notify }) {
   const [submodulo, setSubmodulo] = useState("productos");
   const [search, setSearch] = useState("");
   const [categoria, setCategoria] = useState("");
@@ -3950,8 +3982,13 @@ function Inventario({ productos, persistProductos, config, persistConfig, catego
         <div className="srtf-reportmodules">
           <button className={"srtf-reportmodule" + (submodulo === "productos" ? " active" : "")} onClick={() => setSubmodulo("productos")}>Productos</button>
           <button className={"srtf-reportmodule" + (submodulo === "categorias" ? " active" : "")} onClick={() => setSubmodulo("categorias")}>Categorías</button>
+          <button className={"srtf-reportmodule" + (submodulo === "listas" ? " active" : "")} onClick={() => setSubmodulo("listas")}>Lista de precios</button>
         </div>
       </div>
+
+      {submodulo === "listas" && (
+        <InventarioListasPrecios productos={productos} persistProductos={persistProductos} config={config} persistConfig={persistConfig} clientes={clientes} persistClientes={persistClientes} notify={notify} />
+      )}
 
       {submodulo === "categorias" && (
         <InventarioCategorias categorias={categorias} persistCategorias={persistCategorias} productos={productos} persistProductos={persistProductos} notify={notify} />
@@ -4079,6 +4116,135 @@ function Inventario({ productos, persistProductos, config, persistConfig, catego
         </div>
       )}
       </>
+      )}
+    </div>
+  );
+}
+
+function InventarioListasPrecios({ productos, persistProductos, config, persistConfig, clientes, persistClientes, notify }) {
+  const listas = listasDePrecios(config);
+  const [nombres, setNombres] = useState({});
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pct, setPct] = useState({});
+  const perPage = 25;
+
+  const usan = (id) => clientes.filter((c) => c.listaPreciosId === id);
+  const conPrecio = (id) => productos.filter((p) => p.precios && Number(p.precios[id]) > 0).length;
+
+  function crearLista() {
+    if (listas.length >= LISTAS_MAX) return;
+    const id = "lp" + (listas.some((l) => l.id === "lp1") ? "2" : "1");
+    persistConfig({ ...config, listasPrecios: [...listas, { id, nombre: id === "lp1" ? "Lista 1" : "Lista 2" }] });
+    notify("Lista creada. Ponle nombre y define los precios");
+  }
+  function renombrar(l) {
+    const n = (nombres[l.id] != null ? nombres[l.id] : l.nombre).trim();
+    if (!n) { notify("La lista necesita un nombre", "error"); return; }
+    if (listas.some((x) => x.id !== l.id && x.nombre.toLowerCase() === n.toLowerCase())) { notify("Ya existe una lista con ese nombre", "error"); return; }
+    persistConfig({ ...config, listasPrecios: listas.map((x) => (x.id === l.id ? { ...x, nombre: n } : x)) });
+    setNombres((m) => { const c = { ...m }; delete c[l.id]; return c; });
+    notify("Nombre guardado");
+  }
+  function eliminar(l) {
+    const u = usan(l.id);
+    if (u.length) { notify(`No se puede eliminar: ${u.length} cliente(s) usan "${l.nombre}". Cámbiales la lista primero.`, "error"); return; }
+    if (!window.confirm(`¿Eliminar la lista "${l.nombre}" y todos sus precios?`)) return;
+    persistProductos(productos.map((p) => { if (!p.precios || !(l.id in p.precios)) return p; const pr = { ...p.precios }; delete pr[l.id]; return { ...p, precios: pr }; }));
+    persistConfig({ ...config, listasPrecios: listas.filter((x) => x.id !== l.id) });
+    notify("Lista eliminada");
+  }
+  function fijarPrecio(prod, id, texto) {
+    const v = Number(String(texto).replace(/[^0-9.]/g, "")) || 0;
+    const actual = Number(prod.precios && prod.precios[id]) || 0;
+    if (v === actual) return;
+    persistProductos(productos.map((p) => {
+      if (p.id !== prod.id) return p;
+      const pr = { ...(p.precios || {}) };
+      if (v > 0) pr[id] = v; else delete pr[id];
+      return { ...p, precios: pr };
+    }));
+  }
+  function llenarDesdeBase(l) {
+    const n = Number(pct[l.id]);
+    if (!Number.isFinite(n) || n === 0 && pct[l.id] === undefined) { notify("Escribe el porcentaje (ej.: -5 para 5% menos, 8 para 8% más)", "error"); return; }
+    if (!window.confirm(`Esto reemplaza TODOS los precios de "${l.nombre}" con el precio base ${n >= 0 ? "+" : ""}${n}% (redondeado a 50). ¿Continuar?`)) return;
+    persistProductos(productos.map((p) => {
+      const v = Math.round(((Number(p.precio) || 0) * (1 + n / 100)) / 50) * 50;
+      const pr = { ...(p.precios || {}) };
+      if (v > 0) pr[l.id] = v; else delete pr[l.id];
+      return { ...p, precios: pr };
+    }));
+    notify(`Precios de "${l.nombre}" recalculados`);
+  }
+
+  const filtrados = useMemo(() => {
+    const s = search.trim().toLowerCase();
+    return productos.filter((p) => !s || (p.nombre || "").toLowerCase().includes(s) || (p.codigo || "").toLowerCase().includes(s));
+  }, [productos, search]);
+  const totalPages = Math.max(1, Math.ceil(filtrados.length / perPage));
+  const pagina = filtrados.slice((page - 1) * perPage, page * perPage);
+
+  return (
+    <div>
+      <div className="srtf-card">
+        <h3>Listas de precios</h3>
+        <p className="srtf-hint">Puedes tener hasta {LISTAS_MAX} listas (por ejemplo, Mayoristas y Distribuidores). Cada cliente se asigna a una en Clientes, y al facturarle (o cuando su vendedor toma el pedido) se usa el precio de su lista. Si un producto no tiene precio en la lista, se usa el precio base.</p>
+        {listas.map((l) => (
+          <div key={l.id} className="srtf-item" style={{ gridTemplateColumns: "1fr auto" }}>
+            <div>
+              <input className="srtf-input" style={{ maxWidth: 280, marginBottom: 6 }} value={nombres[l.id] != null ? nombres[l.id] : l.nombre} onChange={(e) => setNombres({ ...nombres, [l.id]: e.target.value })} />
+              <div className="srtf-item-sub">{usan(l.id).length} cliente(s) · {conPrecio(l.id)} de {productos.length} productos con precio propio</div>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+                <span className="srtf-row-sub">Llenar desde el precio base:</span>
+                <input className="srtf-input" style={{ width: 80, marginBottom: 0 }} placeholder="± %" inputMode="decimal" value={pct[l.id] ?? ""} onChange={(e) => setPct({ ...pct, [l.id]: e.target.value })} />
+                <button className="srtf-btn-secondary" onClick={() => llenarDesdeBase(l)}>Aplicar a todos</button>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+              <button className="srtf-btn-primary" onClick={() => renombrar(l)}>Guardar nombre</button>
+              <button className="srtf-btn-secondary" style={{ color: "#B3261E" }} onClick={() => eliminar(l)}>Eliminar</button>
+            </div>
+          </div>
+        ))}
+        {listas.length < LISTAS_MAX && <button className="srtf-addbtn" style={{ marginTop: 10, padding: 14, fontSize: 15 }} onClick={crearLista}>+ Crear lista de precios ({listas.length}/{LISTAS_MAX})</button>}
+      </div>
+
+      {listas.length > 0 && (
+        <div className="srtf-card">
+          <h3>Precios por producto</h3>
+          <input className="srtf-input" placeholder="Buscar por nombre o código…" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
+          <div style={{ overflowX: "auto" }}>
+            <table className="srtf-table">
+              <thead><tr><th>Código</th><th>Producto</th><th style={{ textAlign: "right" }}>Precio base</th>{listas.map((l) => <th key={l.id} style={{ textAlign: "right" }}>{l.nombre}</th>)}</tr></thead>
+              <tbody>
+                {pagina.map((p) => (
+                  <tr key={p.id}>
+                    <td>{p.codigo}</td><td>{p.nombre}</td>
+                    <td style={{ textAlign: "right" }}>{formatCOP(p.precio)}</td>
+                    {listas.map((l) => {
+                      const v = Number(p.precios && p.precios[l.id]) || 0;
+                      return (
+                        <td key={l.id} style={{ textAlign: "right" }}>
+                          <input key={p.id + l.id + v} className="srtf-input" inputMode="numeric" style={{ width: 110, marginBottom: 0, textAlign: "right", borderColor: v && p.costo && v < p.costo ? "#B3261E" : undefined }}
+                            defaultValue={v || ""} placeholder={String(Math.round(p.precio || 0))}
+                            onFocus={(e) => e.target.select()} onBlur={(e) => fijarPrecio(p, l.id, e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") e.target.blur(); }} />
+                          {v > 0 && p.costo && v < p.costo ? <div style={{ color: "#B3261E", fontSize: 11 }}>bajo el costo</div> : null}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
+            <button className="srtf-btn-secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>← Anterior</button>
+            <span className="srtf-row-sub">Página {page} de {totalPages} · {filtrados.length} productos</span>
+            <button className="srtf-btn-secondary" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>Siguiente →</button>
+          </div>
+          <p className="srtf-hint">Deja la casilla vacía para usar el precio base. Se guarda al salir de la casilla o al pulsar Enter.</p>
+        </div>
       )}
     </div>
   );
@@ -5030,47 +5196,175 @@ function Cartera({ carteraPorCliente }) {
 }
 
 /* =========================== CLIENTES =========================== */
-function Clientes({ clientes, persistClientes, notify }) {
-  const [showForm, setShowForm] = useState(false);
-  const [f, setF] = useState({ nombre: "", nit: "", telefono: "", direccion: "" });
+function Clientes({ clientes, persistClientes, ventas, cotizaciones, devoluciones, recibos, config, notify }) {
+  const vacio = { nombre: "", nit: "", telefono: "", direccion: "", correo: "", formaPago: "contado", plazoDias: 30, listaPreciosId: "", vigente: true };
+  const [form, setForm] = useState(null);          // null | { id|null, ...campos }
+  const [f, setF] = useState(vacio);
+  const [filtroEstado, setFiltroEstado] = useState("vigentes");
+  const [busca, setBusca] = useState("");
+  const [aviso, setAviso] = useState(null);         // cliente que no se puede eliminar
+  const [porEliminar, setPorEliminar] = useState(null);
+  const listas = listasDePrecios(config);
 
+  const movimientos = (id) =>
+    (ventas || []).filter((v) => v.clienteId === id).length +
+    (cotizaciones || []).filter((v) => v.clienteId === id).length +
+    (devoluciones || []).filter((v) => v.clienteId === id).length +
+    (recibos || []).filter((v) => v.clienteId === id).length;
+
+  const visibles = clientes
+    .filter((c) => c.id !== "cli-generico")
+    .filter((c) => (filtroEstado === "todos" ? true : filtroEstado === "vigentes" ? clienteVigente(c) : !clienteVigente(c)))
+    .filter((c) => { const s = busca.trim().toLowerCase(); return !s || (c.nombre || "").toLowerCase().includes(s) || (c.nit || "").toLowerCase().includes(s); });
+  const nVigentes = clientes.filter((c) => c.id !== "cli-generico" && clienteVigente(c)).length;
+  const nNo = clientes.filter((c) => c.id !== "cli-generico" && !clienteVigente(c)).length;
+
+  function abrir(c) {
+    setF(c ? { ...vacio, ...c, plazoDias: c.plazoDias || 30, vigente: clienteVigente(c) } : vacio);
+    setForm(c ? c.id : "nuevo");
+  }
   function guardar() {
     if (!f.nombre.trim()) { notify("Indica el nombre del cliente", "error"); return; }
-    persistClientes([...clientes, { id: uid(), ...f }]);
-    notify("Cliente creado");
-    setF({ nombre: "", nit: "", telefono: "", direccion: "" });
-    setShowForm(false);
+    const dup = f.nit.trim() && clientes.find((c) => c.id !== form && (c.nit || "").trim() === f.nit.trim());
+    if (dup) { notify(`Ya existe un cliente con ese NIT: ${dup.nombre}`, "error"); return; }
+    if (f.formaPago === "credito" && !(Number(f.plazoDias) > 0)) { notify("Indica el plazo de crédito en días", "error"); return; }
+    const dato = {
+      nombre: f.nombre.trim(), nit: f.nit.trim(), telefono: f.telefono.trim(), direccion: f.direccion.trim(), correo: (f.correo || "").trim(),
+      formaPago: f.formaPago, plazoDias: f.formaPago === "credito" ? Number(f.plazoDias) : null, listaPreciosId: f.listaPreciosId || "", vigente: f.vigente !== false,
+    };
+    if (form === "nuevo") { persistClientes([...clientes, { id: uid(), ...dato }]); notify("Cliente creado"); }
+    else { persistClientes(clientes.map((c) => (c.id === form ? { ...c, ...dato } : c))); notify("Cliente actualizado"); }
+    setForm(null);
+  }
+  function pedirEliminar(c) {
+    if (movimientos(c.id) > 0) setAviso(c); else setPorEliminar(c);
+  }
+  function eliminar() {
+    persistClientes(clientes.filter((c) => c.id !== porEliminar.id));
+    notify(`Cliente "${porEliminar.nombre}" eliminado`);
+    setPorEliminar(null);
+  }
+  function cambiarVigencia(c, vigente) {
+    persistClientes(clientes.map((x) => (x.id === c.id ? { ...x, vigente } : x)));
+    notify(vigente ? `"${c.nombre}" quedó vigente` : `"${c.nombre}" quedó no vigente: ya no aparece al facturar ni para los vendedores`);
+    setAviso(null);
   }
 
   return (
     <div>
-      <PageHeader title="Clientes" subtitle={`${clientes.length} clientes registrados`}
-        action={<button className="srtf-btn-primary" onClick={() => setShowForm(true)}>+ Nuevo cliente</button>} />
+      <PageHeader title="Clientes" subtitle={`${nVigentes} vigentes${nNo ? ` · ${nNo} no vigentes` : ""}`}
+        action={<button className="srtf-btn-primary" onClick={() => abrir(null)}>+ Nuevo cliente</button>} />
       <div className="srtf-card">
-        <table className="srtf-table">
-          <thead><tr><th>Nombre</th><th>NIT / CC</th><th>Teléfono</th><th>Dirección</th></tr></thead>
-          <tbody>
-            {clientes.map((c) => (
-              <tr key={c.id}><td>{c.nombre}</td><td>{c.nit}</td><td>{c.telefono}</td><td>{c.direccion}</td></tr>
-            ))}
-          </tbody>
-        </table>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12, alignItems: "center" }}>
+          <input className="srtf-input" style={{ flex: 1, minWidth: 180, marginBottom: 0 }} placeholder="Buscar por nombre o NIT…" value={busca} onChange={(e) => setBusca(e.target.value)} />
+          {[["vigentes", "Vigentes"], ["no", "No vigentes"], ["todos", "Todos"]].map(([k, l]) => (
+            <button key={k} className={filtroEstado === k ? "srtf-btn-primary" : "srtf-btn-secondary"} onClick={() => setFiltroEstado(k)}>{l}</button>
+          ))}
+        </div>
+        <div style={{ overflowX: "auto" }}>
+          <table className="srtf-table">
+            <thead><tr><th>Nombre</th><th>NIT / CC</th><th>Teléfono</th><th>Forma de pago</th><th>Lista de precios</th><th>Estado</th><th></th></tr></thead>
+            <tbody>
+              {visibles.map((c) => {
+                const l = listas.find((x) => x.id === c.listaPreciosId);
+                return (
+                  <tr key={c.id} style={{ opacity: clienteVigente(c) ? 1 : 0.6 }}>
+                    <td>{c.nombre}<div className="srtf-row-sub">{c.direccion}</div></td>
+                    <td>{c.nit}</td><td>{c.telefono}</td>
+                    <td>{c.formaPago === "credito" ? `Crédito ${c.plazoDias || 30} d` : "Contado"}</td>
+                    <td>{l ? l.nombre : <span className="srtf-row-sub">Precio base</span>}</td>
+                    <td><span className={"srtf-badge " + (clienteVigente(c) ? "ok" : "off")}>{clienteVigente(c) ? "Vigente" : "No vigente"}</span></td>
+                    <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+                      <button className="srtf-btn-secondary" onClick={() => abrir(c)}>Editar</button>{" "}
+                      <button className="srtf-icon-btn" title="Eliminar" onClick={() => pedirEliminar(c)}>✕</button>
+                    </td>
+                  </tr>
+                );
+              })}
+              {visibles.length === 0 && <tr><td colSpan={7} className="srtf-row-sub">No hay clientes en esta lista.</td></tr>}
+            </tbody>
+          </table>
+        </div>
       </div>
-      {showForm && (
+
+      {form && (
         <div className="srtf-modal-backdrop">
           <div className="srtf-modal">
-            <h3>Nuevo cliente</h3>
+            <h3>{form === "nuevo" ? "Nuevo cliente" : "Editar cliente"}</h3>
             <label className="srtf-label">Nombre / Razón social</label>
             <input className="srtf-input" value={f.nombre} onChange={(e) => setF({ ...f, nombre: e.target.value })} />
-            <label className="srtf-label">NIT / Cédula</label>
-            <input className="srtf-input" value={f.nit} onChange={(e) => setF({ ...f, nit: e.target.value })} />
-            <label className="srtf-label">Teléfono</label>
-            <input className="srtf-input" value={f.telefono} onChange={(e) => setF({ ...f, telefono: e.target.value })} />
-            <label className="srtf-label">Dirección</label>
-            <input className="srtf-input" value={f.direccion} onChange={(e) => setF({ ...f, direccion: e.target.value })} />
+            <div className="srtf-formgrid">
+              <div><label className="srtf-label">NIT / Cédula</label><input className="srtf-input" value={f.nit} onChange={(e) => setF({ ...f, nit: e.target.value })} /></div>
+              <div><label className="srtf-label">Teléfono</label><input className="srtf-input" value={f.telefono} onChange={(e) => setF({ ...f, telefono: e.target.value })} /></div>
+              <div><label className="srtf-label">Correo</label><input className="srtf-input" value={f.correo || ""} onChange={(e) => setF({ ...f, correo: e.target.value })} /></div>
+              <div><label className="srtf-label">Dirección</label><input className="srtf-input" value={f.direccion} onChange={(e) => setF({ ...f, direccion: e.target.value })} /></div>
+            </div>
+            <div style={{ borderTop: "1px solid #E3E8EB", margin: "6px 0 10px", paddingTop: 10 }}>
+              <strong style={{ fontSize: 13 }}>Condiciones comerciales</strong>
+              <div className="srtf-formgrid" style={{ marginTop: 6 }}>
+                <div>
+                  <label className="srtf-label">Forma de pago</label>
+                  <select className="srtf-input" value={f.formaPago} onChange={(e) => setF({ ...f, formaPago: e.target.value })}>
+                    <option value="contado">Contado</option>
+                    <option value="credito">Crédito</option>
+                  </select>
+                </div>
+                {f.formaPago === "credito" && (
+                  <div>
+                    <label className="srtf-label">Plazo (días)</label>
+                    <select className="srtf-input" value={PLAZOS_CREDITO.includes(Number(f.plazoDias)) ? f.plazoDias : "otro"} onChange={(e) => e.target.value !== "otro" && setF({ ...f, plazoDias: Number(e.target.value) })}>
+                      {PLAZOS_CREDITO.map((d) => <option key={d} value={d}>{d} días</option>)}
+                      <option value="otro">Otro…</option>
+                    </select>
+                    {!PLAZOS_CREDITO.includes(Number(f.plazoDias)) && <input className="srtf-input" type="number" min="1" style={{ marginTop: 6 }} value={f.plazoDias} onChange={(e) => setF({ ...f, plazoDias: e.target.value })} />}
+                  </div>
+                )}
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <label className="srtf-label">Lista de precios</label>
+                  <select className="srtf-input" value={f.listaPreciosId || ""} onChange={(e) => setF({ ...f, listaPreciosId: e.target.value })}>
+                    <option value="">Precio base (sin lista)</option>
+                    {listas.map((l) => <option key={l.id} value={l.id}>{l.nombre}</option>)}
+                  </select>
+                  {listas.length === 0 && <div className="srtf-row-sub">Aún no hay listas. Créalas en Inventario → Lista de precios.</div>}
+                </div>
+              </div>
+            </div>
+            {form !== "nuevo" && (
+              <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
+                <input type="checkbox" checked={f.vigente !== false} onChange={(e) => setF({ ...f, vigente: e.target.checked })} />
+                Cliente vigente <span className="srtf-row-sub">(desmárcalo si ya no compra o cerró su negocio)</span>
+              </label>
+            )}
             <div className="srtf-modal-actions">
-              <button className="srtf-btn-secondary" onClick={() => setShowForm(false)}>Cancelar</button>
+              <button className="srtf-btn-secondary" onClick={() => setForm(null)}>Cancelar</button>
               <button className="srtf-btn-primary" onClick={guardar}>Guardar</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {aviso && (
+        <div className="srtf-modal-backdrop">
+          <div className="srtf-modal">
+            <h3>No se puede eliminar</h3>
+            <p style={{ fontSize: 14 }}><strong>{aviso.nombre}</strong> ya tiene movimientos registrados (facturas, recibos u otros), y borrarlo dañaría esa historia. Lo que sí puedes hacer es dejarlo como <strong>No vigente</strong>: conserva su historial, pero ya no aparece al facturar ni para los vendedores.</p>
+            <div className="srtf-modal-actions">
+              <button className="srtf-btn-secondary" onClick={() => setAviso(null)}>Cancelar</button>
+              {clienteVigente(aviso)
+                ? <button className="srtf-btn-primary" onClick={() => cambiarVigencia(aviso, false)}>Marcar como No vigente</button>
+                : <button className="srtf-btn-primary" onClick={() => cambiarVigencia(aviso, true)}>Volver a Vigente</button>}
+            </div>
+          </div>
+        </div>
+      )}
+      {porEliminar && (
+        <div className="srtf-modal-backdrop">
+          <div className="srtf-modal">
+            <h3>Eliminar cliente</h3>
+            <p style={{ fontSize: 14 }}>¿Eliminar a <strong>{porEliminar.nombre}</strong>? No tiene movimientos, así que se puede borrar sin afectar nada. Esta acción no se puede deshacer.</p>
+            <div className="srtf-modal-actions">
+              <button className="srtf-btn-secondary" onClick={() => setPorEliminar(null)}>Cancelar</button>
+              <button className="srtf-btn-primary" style={{ background: "#B3261E" }} onClick={eliminar}>Sí, eliminar</button>
             </div>
           </div>
         </div>
