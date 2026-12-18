@@ -16,7 +16,7 @@ async function leerJson(key, fallback) {
   return fallback;
 }
 
-function SelectorProducto({ indice, enPedido, onElegir, onCerrar }) {
+function SelectorProducto({ indice, enPedido, precioDe, onElegir, onCerrar }) {
   const [texto, setTexto] = useState("");
   const [activo, setActivo] = useState(0);
   const [limite, setLimite] = useState(50);
@@ -49,7 +49,7 @@ function SelectorProducto({ indice, enPedido, onElegir, onCerrar }) {
                 <div key={e.p.id} className={"v-fila" + (i === activo ? " act" : "")} onMouseDown={(ev) => { ev.preventDefault(); elegir(e.p); }}>
                   <span className="v-cod">{e.p.codigo || "—"}</span>
                   <span className="v-nom">{e.p.nombre}</span>
-                  <span className="v-meta"><span style={{ color: e.p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{e.p.stock <= 0 ? "Sin stock" : "Stock " + e.p.stock}</span> · {moneda(e.p.precio)}</span>
+                  <span className="v-meta"><span style={{ color: e.p.stock <= 0 ? "#B3261E" : "#5F717C" }}>{e.p.stock <= 0 ? "Sin stock" : "Stock " + e.p.stock}</span> · {moneda(precioDe(e.p))}</span>
                 </div>
               ))}
               {res.length === 0 && <div className="v-info">No hay productos con esa búsqueda.</div>}
@@ -59,10 +59,10 @@ function SelectorProducto({ indice, enPedido, onElegir, onCerrar }) {
         ) : (
           <>
             <h3>{elegido.nombre}</h3>
-            <div className="v-sub">{elegido.codigo} · {moneda(elegido.precio)} / {elegido.unidad || "und"}{elegido.stock <= 0 ? " · sin stock" : " · stock " + elegido.stock}</div>
+            <div className="v-sub">{elegido.codigo} · {moneda(precioDe(elegido))} / {elegido.unidad || "und"}{elegido.stock <= 0 ? " · sin stock" : " · stock " + elegido.stock}</div>
             <label className="v-lab">Cantidad</label>
             <input autoFocus className="v-in" type="number" min="0" step="any" value={cant} onFocus={(e) => e.target.select()} onChange={(e) => setCant(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") confirmar(false); }} />
-            <div className="v-tot">Subtotal: <strong>{moneda(Math.round(Number(cant) * elegido.precio))}</strong> <span className="v-sub">(antes de IVA)</span></div>
+            <div className="v-tot">Subtotal: <strong>{moneda(Math.round(Number(cant) * precioDe(elegido)))}</strong> <span className="v-sub">(antes de IVA)</span></div>
             <div className="v-acc">
               <button className="v-sec" onClick={() => setElegido(null)}>← Cambiar</button>
               <button className="v-sec" disabled={!(Number(cant) > 0)} onClick={() => confirmar(true)}>Agregar y seguir</button>
@@ -204,13 +204,21 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
     const s = norm(busCli).trim(); if (!s || !cat) return [];
     return (cat.clientes || []).filter((c) => norm(c.nombre).includes(s) || norm(c.nit).includes(s)).slice(0, 6);
   }, [busCli, cat]);
+  // Precio según la lista del cliente elegido (si el producto no tiene precio en esa lista, se usa el precio base).
+  const precioDe = (p) => { const l = cliente && cliente.listaId; const v = l && p.pl ? Number(p.pl[l]) : 0; return v > 0 ? v : p.precio; };
+  const listaNombre = (id) => { const l = ((cat && cat.listas) || []).find((x) => x.id === id); return l ? l.nombre : "Precio base"; };
+  const condiciones = (c) => (c.formaPago === "credito" ? "Crédito " + (c.plazoDias || 30) + " días" : "Contado") + " · " + (c.listaId ? listaNombre(c.listaId) : "Precio base");
+  useEffect(() => {
+    if (!cat) return;
+    setItems((its) => its.map((i) => { const p = (cat.productos || []).find((x) => x.id === i.productoId); return p ? { ...i, precio: precioDe(p) } : i; }));
+  }, [cliente && cliente.id]);
   const total = items.reduce((s, i) => s + Math.round(Number(i.cantidad) * Number(i.precio)), 0);
 
   function agregar(p, cantidad, seguir) {
     setItems((its) => {
       const ya = its.find((i) => i.productoId === p.id);
       if (ya) return its.map((i) => (i.productoId === p.id ? { ...i, cantidad } : i));
-      return [...its, { productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad, precio: p.precio }];
+      return [...its, { productoId: p.id, nombre: p.nombre, codigo: p.codigo || "", unidad: p.unidad || "", cantidad, precio: precioDe(p) }];
     });
     if (!seguir) setModal(false);
   }
@@ -230,6 +238,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
         clienteNuevo: !cliente && nuevoCli ? { nombre: nuevoCli.nombre.trim(), nit: nuevoCli.nit.trim(), telefono: nuevoCli.telefono.trim(), direccion: nuevoCli.direccion.trim() } : null,
         items: items.map(({ productoId, nombre, codigo, unidad, cantidad, precio }) => ({ productoId, nombre, codigo, unidad, cantidad: Number(cantidad), precio })),
         notas: notas.trim(),
+        formaPago: cliente ? cliente.formaPago || "contado" : "contado", plazoDias: cliente ? cliente.plazoDias || null : null, listaId: cliente ? cliente.listaId || "" : "",
       };
       const actuales = await leerJson(KEY_MIS, []);
       const nueva = [...(Array.isArray(actuales) ? actuales : []), pedido];
@@ -271,7 +280,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
             <div className="v-card">
               <h3>Cliente</h3>
               {cliente ? (
-                <div><strong>{cliente.nombre}</strong> <button className="v-link" onClick={() => setCliente(null)}>Cambiar</button></div>
+                <div><strong>{cliente.nombre}</strong> <button className="v-link" onClick={() => setCliente(null)}>Cambiar</button><div className="v-sub">{condiciones(cliente)}</div></div>
               ) : nuevoCli ? (
                 <div className="v-grid">
                   <input className="v-in" placeholder="Nombre o razón social *" value={nuevoCli.nombre} onChange={(e) => setNuevoCli({ ...nuevoCli, nombre: e.target.value })} />
@@ -283,7 +292,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
               ) : (
                 <>
                   <input className="v-in" placeholder="Buscar cliente por nombre o NIT…" value={busCli} onChange={(e) => setBusCli(e.target.value)} />
-                  {sugeridos.map((c) => <div key={c.id} className="v-sug" onClick={() => { setCliente(c); setBusCli(""); }}>{c.nombre} <span className="v-sub">{c.nit ? "NIT " + c.nit : ""}</span></div>)}
+                  {sugeridos.map((c) => <div key={c.id} className="v-sug" onClick={() => { setCliente(c); setBusCli(""); }}>{c.nombre} <span className="v-sub">{c.nit ? "NIT " + c.nit + " · " : ""}{condiciones(c)}</span></div>)}
                   <button className="v-link" onClick={() => setNuevoCli({ nombre: busCli, nit: "", telefono: "", direccion: "" })}>+ Es un cliente nuevo</button>
                 </>
               )}
@@ -334,7 +343,7 @@ export default function VendedorApp({ usuarioId, nombre, correo, cerrarSesion })
           </div>
         )}
       </main>
-      {modal && cat && <SelectorProducto indice={indice} enPedido={items} onElegir={agregar} onCerrar={() => setModal(false)} />}
+      {modal && cat && <SelectorProducto indice={indice} enPedido={items} precioDe={precioDe} onElegir={agregar} onCerrar={() => setModal(false)} />}
     </div>
   );
 }
